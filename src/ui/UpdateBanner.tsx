@@ -126,6 +126,11 @@ export function UpdateBanner({ t }: { t: Strings }) {
       try {
         const v = await (await fetch("/api/update", { cache: "no-store" })).json();
         if (v.version === r.version) location.reload();
+        // a restarted server that is still the old version: the setup did not finish
+        else if (!v.update) {
+          if (poll.current) clearInterval(poll.current);
+          setPhase("error");
+        }
       } catch {}
       if (Date.now() - started > 8 * 60 * 1000) {
         if (poll.current) clearInterval(poll.current);

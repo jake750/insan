@@ -7,19 +7,20 @@
  * POST ?step=download → looks up the latest release itself (the page cannot choose the URL), downloads that
  *                       release's Insan-Setup-X.Y.Z.exe from this repository in the background and checks its
  *                       size and SHA-256 against what GitHub lists.
- * POST ?step=install  → starts the downloaded setup silently in a detached helper that runs the installer (which
+ * POST ?step=install  → starts a helper that outlives this server: it runs the downloaded setup silently (which
  *                       stops this server) and starts the new server. The open window reloads once GET reports
  *                       the new version.
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fetchLatest, isNewer, type Release } from "../../../update/release";
+import { installScript, q } from "../../../update/windows";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -69,23 +70,25 @@ async function download(u: Update, rel: Release) {
   }
 }
 
-function install(u: Update) {
-  // InsanServer.exe sits in the install folder next to launch.ps1
-  const app = dirname(process.execPath);
-  const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
-  const ps = [
-    `$ErrorActionPreference = 'SilentlyContinue'`,
-    `Start-Sleep -Milliseconds 800`,
-    `Start-Process -FilePath ${q(u.setup)} -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCANCEL' -Wait`,
-    `& ${q(join(app, "launch.ps1"))} -ServerOnly`,
-    `Remove-Item -LiteralPath ${q(u.dir)} -Recurse -Force`,
-  ].join("; ");
-  spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", ps], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    cwd: tmpdir(), // not the app folder: the setup replaces it
-  }).unref();
+/**
+ * Starts the helper so that it outlives this server, which the setup stops. Two traps on Windows:
+ * PowerShell started with `detached` has no console and exits without running anything, and Node ends its
+ * direct children with itself. So a hidden PowerShell starts the real helper (its own child is not ended) and leaves.
+ */
+async function install(u: Update): Promise<void> {
+  const script = join(u.dir, "update.ps1");
+  await writeFile(script, "\ufeff" + installScript(u, dirname(process.execPath))); // BOM: Windows PowerShell reads UTF-8 only with one
+  const args = `'-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',${q(`"${script}"`)}`;
+  const code = await new Promise<number | null>((resolve, reject) => {
+    const starter = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", `Start-Process powershell.exe -WindowStyle Hidden -ArgumentList ${args} -ErrorAction Stop`],
+      { stdio: "ignore", windowsHide: true, cwd: tmpdir() }, // not the app folder: the setup replaces it
+    );
+    starter.on("error", reject);
+    starter.on("exit", resolve);
+  });
+  if (code !== 0) throw new Error("The installer could not be started.");
 }
 
 export async function POST(req: Request) {
@@ -115,9 +118,15 @@ export async function POST(req: Request) {
   }
   if (step === "install" || step === "all") {
     if (update?.phase !== "ready") return json({ error: "Download the update first." }, 409);
-    update.phase = "installing";
-    install(update);
-    return json({ ok: true, version: update.version });
+    const u = update;
+    u.phase = "installing";
+    try {
+      await install(u);
+    } catch (e) {
+      u.phase = "ready";
+      return json({ error: e instanceof Error ? e.message : "The installer could not be started." }, 500);
+    }
+    return json({ ok: true, version: u.version });
   }
   return json({ error: "Unknown step." }, 400);
 }

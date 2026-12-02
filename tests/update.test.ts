@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { isNewer, parseRelease } from "../src/update/release";
+import { installScript } from "../src/update/windows";
 import { GEMINI, isLocalEndpoint } from "../src/engine/types";
 
 test("version comparison", () => {
@@ -44,6 +45,13 @@ test("release parsing reads GitHub's SHA-256 of each file", () => {
   });
   assert.equal(r?.apkSha, sha);
   assert.equal(r?.exeSha, undefined);
+});
+
+test("the Windows helper runs the setup, then starts a server again, with paths quoted", () => {
+  const lines = installScript({ setup: "C:\\Users\\O'Neil\\t\\Insan-Setup-1.6.0.exe", dir: "C:\\Users\\O'Neil\\t" }, "C:\\apps\\Insan").split("\r\n");
+  const setup = lines.findIndex((l) => l.startsWith("Start-Process") && l.includes("'C:\\Users\\O''Neil\\t\\Insan-Setup-1.6.0.exe'") && l.endsWith("-Wait"));
+  const server = lines.findIndex((l) => /launch\.ps1' -ServerOnly$/.test(l));
+  assert.ok(setup > 0 && server > setup);
 });
 
 test("only local endpoints skip the key", () => {
