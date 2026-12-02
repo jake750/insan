@@ -8,6 +8,7 @@ import { DSTRINGS } from "./detect/strings";
 import { Dialog } from "./Dialog";
 import { fmt, type Strings, type UILang } from "./i18n";
 import { resetHistoryHandle } from "./history";
+import { closeJobs } from "./job";
 import { IconAlert, IconCheck } from "./Icons";
 import { keyFor, panicWipe, useStore, type Theme } from "./store";
 import { APP_VERSION, checkForUpdates, type CheckResult } from "./UpdateBanner";
@@ -53,7 +54,7 @@ export function SettingsDialog({ t, onClose, errText, onWiped }: { t: Strings; o
   const runTest = async () => {
     setTest({ state: "busy" });
     try {
-      const chat = makeChat(s.providerConfig());
+      const chat = makeChat(s.providerConfig(), { strict: true });
       await chat({ system: "Reply with the single word OK.", user: "ping", maxTokens: kind === "anthropic" ? 2000 : 30 });
       setTest({ state: "ok" });
     } catch (e) {
@@ -362,6 +363,7 @@ export function SettingsDialog({ t, onClose, errText, onWiped }: { t: Strings; o
             onClick={async () => {
               if (!confirm(t.panicConfirm)) return;
               resetHistoryHandle();
+              closeJobs();
               await panicWipe();
               onWiped();
               onClose();

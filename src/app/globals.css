@@ -328,6 +328,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .notice.error { background: var(--del-soft); border-color: transparent; color: var(--ink); }
 .notice.warn { border-color: var(--accent); }
 .notice .grow { flex: 1; }
+/* a long message with its buttons: the buttons go under the text on a phone */
+@media (max-width: 640px) { .notice:has(> .btn) { flex-wrap: wrap; } .notice:has(> .btn) > .grow { flex-basis: calc(100% - 40px); } }
 
 .empty { height: 100%; display: flex; flex-direction: column; justify-content: center; padding: 32px 36px; gap: 10px; max-width: 520px; }
 .empty h2 { font-family: var(--font-text); font-size: 24px; font-weight: 500; margin: 0; letter-spacing: -0.01em; line-height: 1.25; }
@@ -631,6 +633,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   }
   .action-bar .btn { height: 48px; min-width: 48px; justify-content: center; font-size: 15px; }
   .action-bar .btn-primary { border-radius: 12px; }
+  .action-bar .btn { padding-inline: 10px; gap: 6px; white-space: nowrap; }
+  .action-bar .btn svg { flex: none; }
   .toast-wrap { bottom: calc(92px + var(--safe-b) + var(--kb, 0px)); }
 
   .sheet-scrim { place-items: end stretch; }

@@ -48,6 +48,7 @@ export async function judge(sentences: string[], provider: ProviderConfig, signa
       user: buildJudgeUser(list, lang),
       maxTokens: provider.kind === "anthropic" ? 16000 : Math.max(800, list.length * 60),
       signal,
+      role: "check",
     });
     return parseJudge(raw, list);
   };

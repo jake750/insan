@@ -5,8 +5,9 @@ import { analyzeText } from "../analysis/metrics";
 import { ADAPTERS, type DetectionResult } from "../detection";
 import { detectLocal } from "../detection/local";
 import { finishProcessText, getProcessText, haptic, hideSplash, isNative, keepAwake, nativeCopy, nativeSave, onSharedText, shareText, themeSystemBars } from "../native";
-import { writeDocx, type DocxSource } from "../engine/docx";
-import type { ChunkCache, Scorer } from "../engine/pipeline";
+import { writeDocx } from "../engine/docx";
+import { secondsToReset } from "../engine/gemini-models";
+import type { Scorer } from "../engine/pipeline";
 import { Onboarding } from "./Onboarding";
 import { XSTRINGS } from "./strings-x";
 import { DetectReport, reasonText } from "./detect/DetectReport";
@@ -17,12 +18,13 @@ import { Sheet } from "./Sheet";
 import { buildDoc, docText, findSeg, replaceParagraph, updateSeg, type Doc } from "../engine/doc";
 import { alternatives, runPipeline } from "../engine/pipeline";
 import { detectLang, wordCount } from "../engine/text";
-import { EngineError, MODES, chunkConcurrency, chunkWords, isLocalEndpoint, type DocBrief, type Mode, type PipelineStage, type VerifyIssue } from "../engine/types";
+import { EngineError, MODES, chunkConcurrency, chunkWords, isGemini, isLocalEndpoint, type DocBrief, type Mode, type PipelineStage, type VerifyIssue } from "../engine/types";
 import { CommandPalette, type Command } from "./CommandPalette";
 import { Dialog } from "./Dialog";
 import { copyText, download, esc, exportDocx, exportPdf, exportText, importDocument } from "./files";
 import { addHistory, type HistoryItem } from "./history";
 import { HistoryDialog } from "./HistoryDialog";
+import { clearJob, loadJob, PartCache, saveJob, type FileInfo, type Job } from "./job";
 import { MODE_HINTS, MODE_LABELS, STRINGS, fmt, type Strings, type UILang } from "./i18n";
 
 /** Short label for one meaning-check finding; a protected item is "restored" once fixed, "missing" while not. */
@@ -88,15 +90,6 @@ interface RunState {
   score?: number;
 }
 
-/** The file the text came from; a .docx keeps its original so the result can go back into the same layout. */
-interface FileInfo {
-  name: string;
-  kind: "txt" | "md" | "docx" | "pdf";
-  pages?: number;
-  kept: number;
-  docx?: DocxSource;
-}
-
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = isMac ? "⌘" : "Ctrl";
 
@@ -144,7 +137,13 @@ export default function App() {
   const [file, setFile] = useState<FileInfo | null>(null);
   const [importing, setImporting] = useState<{ name: string; p?: number; n?: number } | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const chunkCache = useRef<ChunkCache>(new Map());
+  const chunkCache = useRef(new PartCache());
+  /** an unfinished long rewrite from an earlier session (or stopped a moment ago) */
+  const [saved, setSaved] = useState<Job | null>(null);
+  /** when today's limit renews, after a run it stopped; and the text of that run */
+  const [resumeAt, setResumeAt] = useState(0);
+  const ranInput = useRef("");
+  const continueRun = useRef(false);
   const dragDepth = useRef(0);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -183,6 +182,12 @@ export default function App() {
       setInput(p.text);
       setTab("output");
       setProc({ readOnly: p.readOnly });
+    });
+    void loadJob().then((r) => {
+      if (!r) return;
+      chunkCache.current.restore(r.parts);
+      setSaved(r.job);
+      setTab("output"); // on a phone the notice with Continue is there
     });
     let off = () => {};
     onSharedText((txt) => {
@@ -252,10 +257,10 @@ export default function App() {
     return () => clearTimeout(id);
   }, [input]);
 
-  const toast = useCallback((text: string) => {
+  const toast = useCallback((text: string, ms = 2600) => {
     const id = Date.now() + Math.random();
     setToasts((ts) => [...ts, { id, text }]);
-    setTimeout(() => setToasts((ts) => ts.filter((x) => x.id !== id)), 2600);
+    setTimeout(() => setToasts((ts) => ts.filter((x) => x.id !== id)), ms);
   }, []);
 
   /* ---------- derived ---------- */
@@ -293,15 +298,23 @@ export default function App() {
   // the imported Word file can take the rewrite back only while the text is still the one it produced
   const sameLayout = !!file?.docx && input === file.docx.input;
 
+  /** "09:00", or "Thursday 09:00" when it isn't today */
+  const clock = useCallback(
+    (at: number) => {
+      const sameDay = new Date(at).toDateString() === new Date().toDateString();
+      return new Intl.DateTimeFormat(`${uiLang}-u-nu-latn`, { weekday: sameDay ? undefined : "long", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(at);
+    },
+    [uiLang],
+  );
   const errText = useCallback(
     (e: unknown) => {
       if (e instanceof EngineError) {
         const key = `err_${e.code}` as keyof typeof t;
-        return fmt(t[key] ?? t.err_unknown, { m: e.message, s: e.retryAfter ?? 30 });
+        return fmt(t[key] ?? t.err_unknown, { m: e.message, s: e.retryAfter ?? 30, t: clock(Date.now() + (e.retryAfter ?? secondsToReset()) * 1000) });
       }
       return fmt(t.err_unknown, { m: e instanceof Error ? e.message : String(e) });
     },
-    [t],
+    [t, clock],
   );
 
   /* ---------- doc history (undo / redo) ---------- */
@@ -345,6 +358,9 @@ export default function App() {
     abortRef.current = ac;
     streamRef.current = "";
     setStreaming("");
+    setResumeAt(0);
+    setRetryIn(0);
+    ranInput.current = input;
     const started = Date.now();
     setRun({ stage: "analyzing", chunk: 0, total: 1, done: 0, started });
     void keepAwake(true);
@@ -358,13 +374,22 @@ export default function App() {
     };
     // a new text or new settings make earlier finished chunks useless; a retry of the same run reuses them
     if (chunkCache.current.size > 400) chunkCache.current.clear();
+    // a long text: every finished part is kept on this device until the whole is done
+    // (a short one never touches the unfinished long one)
+    const long = wordCount(input) > chunkWords(providerCfg);
+    const job: Job = { savedAt: started, input, file: file ? { ...file, docx: sameLayout ? file.docx : undefined } : null, done: 0, total: parts };
+    if (long) {
+      setSaved(null);
+      void saveJob(job);
+    }
+    const told = new Set<string>();
     try {
       const res = await runPipeline({
         input,
         options: refineOn ? opts : { ...opts, target: 0 },
         provider: providerCfg,
         signal: ac.signal,
-        cache: chunkCache.current,
+        cache: long ? chunkCache.current : undefined,
         scorer: refineOn ? scorer : undefined,
         onEvent: (e) => {
           if (e.text !== undefined) {
@@ -372,12 +397,21 @@ export default function App() {
             setStreaming(e.text);
           }
           if (e.brief) setBrief(e.brief);
+          job.total = e.stage === "refining" ? job.total : (e.totalChunks ?? job.total);
+          if (e.model && !told.has(e.model)) {
+            told.add(e.model);
+            toast(fmt(x.modelSwitch, { m: e.model }), 6000);
+          }
+          if (e.done !== undefined && e.done > job.done) {
+            job.done = e.done;
+            if (long) void saveJob({ ...job });
+          }
           setRun((r) => {
             const base = r ?? { stage: e.stage, chunk: 0, total: 1, done: 0, started };
             const done = e.done ?? base.done;
             return {
               ...base,
-              stage: e.waitSec ? base.stage : e.stage,
+              stage: e.waitSec || e.model ? base.stage : e.stage,
               chunk: e.chunk ?? base.chunk,
               total: e.stage === "refining" ? base.total : e.totalChunks ?? base.total,
               done,
@@ -391,7 +425,11 @@ export default function App() {
       });
       commit(buildDoc(input, res.output));
       setLocked(new Set());
-      chunkCache.current.clear(); // kept only to resume a failed run; "Regenerate" must write a fresh version
+      // kept only to resume a failed run; "Regenerate" must write a fresh version
+      if (long) {
+        chunkCache.current.clear();
+        void clearJob();
+      }
       haptic("success");
       if (document.visibilityState === "hidden") {
         const prev = document.title;
@@ -415,13 +453,49 @@ export default function App() {
       if (streamRef.current.trim()) commit(buildDoc(input, streamRef.current)); // keep what was written
       setError(err);
       if (err.code === "rate_limit") setRetryIn(err.retryAfter ?? 30);
+      if (err.code === "quota") {
+        job.resumeAt = Date.now() + (err.retryAfter ?? secondsToReset()) * 1000;
+        setResumeAt(job.resumeAt);
+      }
+      if (long) {
+        void saveJob({ ...job });
+        setSaved({ ...job });
+      }
     } finally {
       setStreaming(null);
       setRun(null);
       abortRef.current = null;
       void keepAwake(false);
     }
-  }, [busy, input, hasModel, options, store, commit, lang, det, d, x]);
+  }, [busy, input, file, sameLayout, parts, hasModel, options, store, commit, lang, det, d, x, toast]);
+
+  // stopped by a daily limit: carry on by itself once it renews, if Insan is still open on the same text
+  useEffect(() => {
+    if (!resumeAt || error?.code !== "quota") return;
+    const id = setInterval(() => {
+      if (Date.now() > resumeAt + 20_000 && !busyRef.current && input === ranInput.current) void humanize();
+    }, 15_000);
+    return () => clearInterval(id);
+  }, [resumeAt, error, input, humanize]);
+
+  /** Continue the rewrite of an earlier session: its text and file come back first. */
+  const continueSaved = () => {
+    if (!saved) return;
+    if (input === saved.input) return void humanize();
+    continueRun.current = true;
+    setInput(saved.input);
+    setFile(saved.file);
+  };
+  useEffect(() => {
+    if (!continueRun.current || !input.trim()) return;
+    continueRun.current = false;
+    void humanize();
+  }, [input, humanize]);
+  const discardSaved = () => {
+    setSaved(null);
+    chunkCache.current.clear();
+    void clearJob();
+  };
 
   // a clock for the time-left estimate and the rate-limit countdown, only while a run is going
   useEffect(() => {
@@ -1007,7 +1081,7 @@ export default function App() {
             </div>
           )}
           {words > 1500 && (
-            <div className="notice warn" role="note">
+            <div className="notice warn" role="note" dir="auto">
               {words > 20000 && !file ? fmt(t.veryLongText, { w: words.toLocaleString(uiLang) }) : chunkConcurrency(provider) > 1 ? fmt(x.importLong, { w: words.toLocaleString(uiLang), n: parts }) : fmt(t.longText, { n: parts })}
             </div>
           )}
@@ -1167,13 +1241,30 @@ export default function App() {
           {error && (
             <div className={`notice ${error.code === "aborted" ? "" : "error"}`} role="alert">
               <IconAlert size={16} />
-              <div className="grow">{error.code === "rate_limit" ? fmt(t.err_rate_limit, { s: retryIn }) : errText(error)}</div>
-              {(error.code === "auth" || error.code === "no_key" || error.code === "network" || error.code === "cors") && (
+              <div className="grow" dir="auto">
+                {error.code === "rate_limit" ? fmt(t.err_rate_limit, { s: retryIn }) : error.code === "quota" && resumeAt && isGemini(provider.baseUrl) ? fmt(x.quotaUsed, { t: clock(resumeAt) }) : errText(error)}
+                {saved && saved.done > 0 && input === saved.input && <> {fmt(x.partsSaved, { d: saved.done, n: saved.total })}</>}
+                {error.code === "quota" && resumeAt > 0 && <> {x.quotaAuto}</>}
+              </div>
+              {(error.code === "auth" || error.code === "no_key" || error.code === "network" || error.code === "cors" || error.code === "quota") && (
                 <button className="btn btn-line" onClick={() => setDialog("settings")}>{t.openSettings}</button>
               )}
               {error.code !== "aborted" && error.code !== "auth" && error.code !== "no_key" && (
-                <button className="btn btn-line" disabled={retryIn > 0} onClick={humanize}>{t.retry}</button>
+                <button className="btn btn-line" disabled={error.code === "rate_limit" && retryIn > 0} onClick={humanize}>{error.code === "quota" ? x.continueRun : t.retry}</button>
               )}
+            </div>
+          )}
+          {saved && !busy && (!error || input !== saved.input) && (
+            <div className="notice warn resume" role="status">
+              <IconHistory size={16} />
+              <div className="grow" dir="auto">
+                <strong>{x.unfinished}</strong>{" "}
+                {saved.file && <><bdi>{saved.file.name}</bdi> · </>}
+                {saved.done > 0 && fmt(x.partsSaved, { d: saved.done, n: saved.total })}
+                {saved.resumeAt && saved.resumeAt > Date.now() ? <> {fmt(x.renewsAt, { t: clock(saved.resumeAt) })}</> : null}
+              </div>
+              <button className="btn btn-primary" onClick={continueSaved} disabled={!hasModel}>{x.continueRun}</button>
+              <button className="btn btn-icon" onClick={discardSaved} aria-label={x.discardRun} title={x.discardRun}><IconX size={16} /></button>
             </div>
           )}
           <div className="pane-body" ref={outRef}>

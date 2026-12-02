@@ -1,6 +1,7 @@
 // Model providers. Requests go straight from the browser to the provider the user picked
 // (or through the optional stateless proxy). Nothing is logged anywhere.
 import Anthropic from "@anthropic-ai/sdk";
+import { answered, listModels, pick, rest, type Role } from "./gemini-models";
 import { EngineError, GEMINI, isGemini, isLocalEndpoint, type ProviderConfig } from "./types";
 
 export interface ChatRequest {
@@ -9,6 +10,17 @@ export interface ChatRequest {
   maxTokens: number;
   signal?: AbortSignal;
   onText?: (delta: string) => void;
+  /** called before the request is sent again, e.g. to clear what was streamed */
+  reset?: () => void;
+  /** what the answer is for; services with several models can give helper calls to a lighter one */
+  role?: Role;
+}
+
+export interface ChatOptions {
+  /** another model continues because the chosen one is used up for today */
+  onModel?: (model: string, instead: string) => void;
+  /** report a model that doesn't exist instead of using another one (the Test button in Settings) */
+  strict?: boolean;
 }
 
 export type Chat = (req: ChatRequest) => Promise<string>;
@@ -137,7 +149,7 @@ function openaiChat(cfg: ProviderConfig): Chat {
       });
       if (signal?.aborted) throw new EngineError("aborted", "Stopped.");
       const data = typeof r.data === "string" ? JSON.parse(r.data || "{}") : r.data;
-      if (r.status >= 400) throw statusError(r.status, errorMessage(data, `HTTP ${r.status}`));
+      if (r.status >= 400) throw statusError(r.status, errorMessage(data, `HTTP ${r.status}`), retryDelay(data), quotaOf(data));
       const out = stripThinking(String(data?.choices?.[0]?.message?.content ?? ""));
       onText?.(out);
       return out;
@@ -149,7 +161,8 @@ function openaiChat(cfg: ProviderConfig): Chat {
 
     let res: Response;
     try {
-      res = await fetchWithRetry(url, { method: "POST", headers, body: JSON.stringify(body), signal });
+      // Gemini limits are handled by switching models (geminiChat), not by asking the same one again
+      res = await fetchWithRetry(url, { method: "POST", headers, body: JSON.stringify(body), signal }, isGemini(base) ? 1 : 3);
     } catch (e) {
       if (signal?.aborted) throw new EngineError("aborted", "Stopped.");
       if (native) {
@@ -198,6 +211,7 @@ const COMPAT_KEYS = new Set<string>();
 const geminiTokens = (n: number) => Math.min(65_000, Math.max(8192, n * 3));
 
 type GeminiReply = {
+  error?: { code?: number };
   candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] }; finishReason?: string }[];
   promptFeedback?: { blockReason?: string };
 };
@@ -207,13 +221,13 @@ const geminiText = (d: GeminiReply) => (d.candidates?.[0]?.content?.parts ?? [])
 const BLOCKED = /^(SAFETY|RECITATION|BLOCKLIST|PROHIBITED_CONTENT|SPII)$/;
 const geminiBlocked = (d: GeminiReply) => !!d.promptFeedback?.blockReason || BLOCKED.test(d.candidates?.[0]?.finishReason ?? "");
 
-function geminiChat(cfg: ProviderConfig): Chat {
-  const compat = openaiChat(cfg); // also checks that there is a key
+function geminiChat(cfg: ProviderConfig, opts: ChatOptions): Chat {
+  openaiChat(cfg); // checks that there is a key
   const base = GEMINI.baseUrl.replace(/\/openai$/, "");
   const key = cfg.apiKey.trim();
-  const model = cfg.model.trim().replace(/^models\//, "");
+  const chosen = cfg.model.trim().replace(/^models\//, "");
 
-  const direct: Chat = async ({ system, user, maxTokens, signal, onText }) => {
+  const direct = async (model: string, { system, user, maxTokens, signal, onText }: ChatRequest): Promise<string> => {
     const url = (verb: string) => `${base}/models/${encodeURIComponent(model)}:${verb}`;
     const headers = { "content-type": "application/json", "x-goog-api-key": key };
     const body = {
@@ -231,7 +245,7 @@ function geminiChat(cfg: ProviderConfig): Chat {
       });
       if (signal?.aborted) throw new EngineError("aborted", "Stopped.");
       const data = typeof r.data === "string" ? JSON.parse(r.data || "{}") : r.data;
-      if (r.status >= 400) throw statusError(r.status, errorMessage(data, `HTTP ${r.status}`), retryDelay(data));
+      if (r.status >= 400) throw statusError(r.status, errorMessage(data, `HTTP ${r.status}`), retryDelay(data), quotaOf(data));
       const out = geminiText(data);
       if (!out && geminiBlocked(data)) throw refused();
       onText?.(out);
@@ -242,7 +256,7 @@ function geminiChat(cfg: ProviderConfig): Chat {
     if (native && NO_STREAM.has(base)) return nativeOnce();
     let res: Response;
     try {
-      res = await fetchWithRetry(`${url("streamGenerateContent")}?alt=sse`, { method: "POST", headers, body: JSON.stringify(body), signal });
+      res = await fetch(`${url("streamGenerateContent")}?alt=sse`, { method: "POST", headers, body: JSON.stringify(body), signal });
     } catch {
       if (signal?.aborted) throw new EngineError("aborted", "Stopped.");
       if (native) {
@@ -261,6 +275,8 @@ function geminiChat(cfg: ProviderConfig): Chat {
       } catch {
         continue;
       }
+      // an error can also arrive in the middle of a stream; without this the text would just end early
+      if (d.error) throw statusError(d.error.code ?? 500, errorMessage(d, "stream error"), retryDelay(d), quotaOf(d));
       blocked ||= geminiBlocked(d);
       const delta = geminiText(d);
       if (!delta) continue;
@@ -271,18 +287,59 @@ function geminiChat(cfg: ProviderConfig): Chat {
     return stripThinking(text);
   };
 
-  return async (req) => {
+  /** One request to one model. */
+  const ask = async (model: string, req: ChatRequest): Promise<string> => {
+    const compat = openaiChat({ ...cfg, model });
     // the optional proxy speaks the compatible format
     if ((cfg.useProxy && !nativeHttp()) || COMPAT_KEYS.has(key)) return compat(req);
     try {
-      return await direct(req);
+      return await direct(model, req);
     } catch (e) {
       if (!(e instanceof EngineError) || e.code !== "auth") throw e;
-      const out = await compat(req).catch(() => {
-        throw e; // refused on both: report the first answer
+      const out = await compat(req).catch((e2) => {
+        // a limit on the second route means the key itself is fine there; refused on both: report the first answer
+        if (!(e2 instanceof EngineError) || (e2.code !== "rate_limit" && e2.code !== "quota")) throw e;
+        COMPAT_KEYS.add(key);
+        throw e2;
       });
       COMPAT_KEYS.add(key);
       return out;
+    }
+  };
+
+  return async (req) => {
+    const role = req.role ?? "write";
+    let failed: EngineError | null = null;
+    const listed = await listModels(key);
+    for (;;) {
+      if (req.signal?.aborted) throw new EngineError("aborted", "Stopped.");
+      const p = pick(key, chosen, listed, role);
+      if ("wait" in p) throw new EngineError("rate_limit", "Rate limit reached.", p.wait);
+      if ("used" in p) {
+        if (p.resetIn) throw new EngineError("quota", "The free daily limit of this key is used up.", p.resetIn);
+        throw failed ?? new EngineError("bad_request", `This key can't use the model ${chosen}.`);
+      }
+      if (p.instead && role === "write") opts.onModel?.(p.model, p.instead);
+      try {
+        const out = await ask(p.model, req);
+        answered(key, p.model);
+        return out;
+      } catch (e) {
+        if (!(e instanceof EngineError)) throw e;
+        const missing = e.code === "bad_request" && (e.info.status === 404 || /not found|not supported|no longer available|deprecated/i.test(e.message));
+        // a fallback model this key may not use is not a problem with the key
+        const locked = e.code === "auth" && p.model !== chosen && e.info.status === 403;
+        if (e.code === "quota") rest(key, p.model, "day", e.retryAfter);
+        else if (e.code === "rate_limit") rest(key, p.model, "minute", e.retryAfter);
+        else if (e.code === "overloaded") rest(key, p.model, "busy");
+        else if ((missing && !(opts.strict && p.model === chosen)) || locked) rest(key, p.model, "gone");
+        else throw e;
+        // "gemini-flash-latest" and the model behind it share one limit
+        if (e.info.model && e.info.model !== p.model && (e.code === "quota" || e.code === "rate_limit"))
+          rest(key, e.info.model, e.code === "quota" ? "day" : "minute", e.retryAfter);
+        failed = e;
+        req.reset?.();
+      }
     }
   };
 }
@@ -360,28 +417,51 @@ function retryDelay(data: unknown): number | undefined {
   return sec > 0 ? Math.ceil(sec) : undefined;
 }
 
-function statusError(status: number, msg: string, retryAfter?: number): EngineError {
-  if (isKeyProblem(status, msg)) return new EngineError("auth", `The endpoint rejected the key: ${msg}`);
-  if (status === 429) return new EngineError("rate_limit", "Rate limit reached.", retryAfter || 30);
-  if (status >= 500) return new EngineError("overloaded", `Provider error: ${msg}`);
-  return new EngineError("bad_request", msg);
+/** What Google says ran out (error.details[].violations[]): the day's allowance or this minute's, and for which model. */
+function quotaOf(data: unknown): { daily: boolean; model?: string } {
+  const d = (Array.isArray(data) ? data[0] : data) as
+    | { error?: { details?: { violations?: { quotaId?: string; quotaValue?: string; quotaDimensions?: { model?: string } }[] }[] } }
+    | undefined;
+  const list = (Array.isArray(d?.error?.details) ? d.error.details : []).flatMap((x) => (Array.isArray(x?.violations) ? x.violations : []));
+  return {
+    daily: list.some((v) => /PerDay|Daily/i.test(v.quotaId ?? "") || v.quotaValue === "0"),
+    model: list.map((v) => v.quotaDimensions?.model).find(Boolean),
+  };
+}
+
+/** A longer wait than this is a daily allowance, whatever the service calls it. */
+const LONG_WAIT = 10 * 60;
+
+function statusError(status: number, msg: string, retryAfter?: number, quota: { daily: boolean; model?: string } = { daily: false }): EngineError {
+  const info = { status, model: quota.model };
+  if (isKeyProblem(status, msg)) return new EngineError("auth", `The endpoint rejected the key: ${msg}`, undefined, info);
+  if (status === 429) {
+    const long = (retryAfter ?? 0) > LONG_WAIT;
+    // Google sometimes asks to retry "in 34 s" for a limit that only renews at midnight: then the wait is worked out elsewhere
+    if (quota.daily || long) return new EngineError("quota", "The daily limit is used up.", long ? retryAfter : undefined, info);
+    return new EngineError("rate_limit", "Rate limit reached.", retryAfter || 30, info);
+  }
+  if (status >= 500) return new EngineError("overloaded", `Provider error: ${msg}`, undefined, info);
+  return new EngineError("bad_request", msg, undefined, info);
 }
 
 async function httpError(res: Response): Promise<EngineError> {
   let msg = `${res.status} ${res.statusText}`;
   let asked: number | undefined;
+  let quota: { daily: boolean; model?: string } | undefined;
   try {
     const data = await res.json();
     msg = errorMessage(data, msg);
     asked = retryDelay(data);
+    quota = quotaOf(data);
   } catch {
     /* ignore */
   }
-  return statusError(res.status, msg, Number(res.headers.get("retry-after")) || asked);
+  return statusError(res.status, msg, Number(res.headers.get("retry-after")) || asked, quota);
 }
 
-export function makeChat(cfg: ProviderConfig): Chat {
-  return cfg.kind === "anthropic" ? anthropicChat(cfg) : isGemini(cfg.baseUrl) ? geminiChat(cfg) : openaiChat(cfg);
+export function makeChat(cfg: ProviderConfig, opts: ChatOptions = {}): Chat {
+  return cfg.kind === "anthropic" ? anthropicChat(cfg) : isGemini(cfg.baseUrl) ? geminiChat(cfg, opts) : openaiChat(cfg);
 }
 
 /** Parse a JSON object out of a model reply that may have fences or chatter around it. */

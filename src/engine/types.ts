@@ -214,14 +214,19 @@ export interface PipelineEvent {
   score?: number;
   /** seconds the pipeline is waiting for the provider's rate limit to reset */
   waitSec?: number;
+  /** the free limit of one model is used up for today: this one continues */
+  model?: string;
 }
 
 /** Normalised provider error so the UI can show a designed state for each. */
 export class EngineError extends Error {
   constructor(
-    public code: "no_key" | "auth" | "rate_limit" | "network" | "cors" | "refusal" | "overloaded" | "bad_request" | "aborted" | "unknown",
+    /** "rate_limit": wait a moment. "quota": the day's allowance is used up (retryAfter = seconds until it renews). */
+    public code: "no_key" | "auth" | "rate_limit" | "quota" | "network" | "cors" | "refusal" | "overloaded" | "bad_request" | "aborted" | "unknown",
     message: string,
     public retryAfter?: number,
+    /** HTTP status, and the model the provider says the limit is about */
+    public info: { status?: number; model?: string } = {},
   ) {
     super(message);
   }

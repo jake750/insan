@@ -51,7 +51,7 @@ test("a key refused on Google's route falls back to the compatible one, and stay
   const urls: string[] = [];
   await withFetch(
     (url) => {
-      urls.push(url);
+      if (!url.includes("/models?")) urls.push(url);
       return url.includes("/openai/")
         ? sse({ choices: [{ delta: { content: "ok" } }] })
         : json(401, { error: { message: "API key not valid.", status: "UNAUTHENTICATED" } });

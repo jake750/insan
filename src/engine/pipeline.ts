@@ -11,9 +11,11 @@ import {
   buildRepairUser,
   buildRewriteSystem,
   buildRewriteUser,
+  buildRefineManyUser,
   buildRefineUser,
   buildVerifyUser,
   COPIED_NOTE,
+  REFINE_MANY_TASK,
   REFINE_TASK,
 } from "./prompts";
 import { makeChat, parseJsonReply, stripThinking, type Chat, type ChatRequest } from "./providers";
@@ -27,6 +29,7 @@ import {
   type PipelineEvent,
   chunkConcurrency,
   chunkWords,
+  isGemini,
   type ProviderConfig,
   type RewriteOptions,
   type VerifyIssue,
@@ -45,8 +48,15 @@ export interface Scored {
 }
 export type Scorer = (text: string, signal?: AbortSignal) => Promise<Scored>;
 
-/** Finished chunks of earlier runs, so "Retry" after a failure resumes instead of starting over. */
-export type ChunkCache = Map<string, { rewritten: string; result: ChunkResult }>;
+/** Finished chunks of earlier runs, so "Continue" after a failure resumes instead of starting over. */
+export type ChunkCache = Map<string, FinishedChunk>;
+export interface FinishedChunk {
+  rewritten: string;
+  result: ChunkResult;
+}
+
+/** Errors no helper call may swallow: the user stopped, or the key is bad. */
+const fatal = (e: unknown) => e instanceof EngineError && (e.code === "aborted" || e.code === "auth");
 
 interface RunArgs {
   input: string;
@@ -68,20 +78,19 @@ const sleep = (ms: number, signal?: AbortSignal) =>
     }, { once: true });
   });
 
-type PatientRequest = ChatRequest & { /** called before a retry, e.g. to clear what was streamed */ reset?: () => void };
-
 /**
  * A chat that waits out rate limits and brief outages instead of failing a 40-page report at page 31.
- * Rate limit: wait what the provider asks (5–65 s), up to 4 times. Overloaded/network: back off 3, 6, 12 s.
+ * Rate limit: wait what the provider asks (5–65 s), up to 8 times. Overloaded/network: back off 3, 6, 12 s.
+ * A daily limit ("quota") is not worth waiting for here: it ends the run, and what is finished is kept.
  */
 export function patient(chat: Chat, opts: { signal?: AbortSignal; onWait?: (sec: number) => void; onLimit?: () => void } = {}) {
-  return async (req: PatientRequest): Promise<string> => {
+  return async (req: ChatRequest): Promise<string> => {
     for (let attempt = 0; ; attempt++) {
       try {
         return await chat(req);
       } catch (e) {
         if (!(e instanceof EngineError) || opts.signal?.aborted) throw e;
-        const max = e.code === "rate_limit" ? 4 : e.code === "overloaded" ? 3 : e.code === "network" ? 2 : 0;
+        const max = e.code === "rate_limit" ? 8 : e.code === "overloaded" ? 3 : e.code === "network" ? 2 : 0;
         if (attempt >= max) throw e;
         if (e.code === "rate_limit") opts.onLimit?.();
         const wait = e.code === "rate_limit" ? Math.min(65, Math.max(5, e.retryAfter ?? 20)) : 3 * 2 ** attempt;
@@ -160,7 +169,7 @@ export function acceptPolish(before: string, after: string, placeholders: string
 async function analyze(chat: Chat, text: string, signal?: AbortSignal): Promise<Partial<DocBrief> | null> {
   const sample = text.split(/\s+/).slice(0, 2500).join(" ");
   try {
-    const raw = await chat({ system: ANALYZE_SYSTEM, user: buildAnalyzeUser(sample), maxTokens: 6000, signal });
+    const raw = await chat({ system: ANALYZE_SYSTEM, user: buildAnalyzeUser(sample), maxTokens: 6000, signal, role: "check" });
     return parseJsonReply<Partial<DocBrief>>(raw);
   } catch (e) {
     if (e instanceof EngineError && e.code !== "bad_request" && e.code !== "unknown") throw e;
@@ -177,7 +186,7 @@ export async function runPipeline({ input, options, provider, signal: outer, onE
 
   let limit = chunkConcurrency(provider);
   const emit = (e: PipelineEvent) => onEvent?.(e);
-  const chat = patient(makeChat(provider), {
+  const chat = patient(makeChat(provider, { onModel: (model) => emit({ stage: "rewriting", model }) }), {
     signal,
     onWait: (sec) => emit({ stage: "rewriting", waitSec: sec }),
     onLimit: () => (limit = 1), // the provider is saturated: one chunk at a time from now on
@@ -207,7 +216,9 @@ export async function runPipeline({ input, options, provider, signal: outer, onE
   const maxWords = chunkWords(provider);
   const chunks = chunkBlocks(splitBlocks(prot.text), maxWords).map((c) => c.join("\n\n"));
   const system = buildRewriteSystem(options, brief);
-  const cacheKey = (chunk: string) => `${provider.kind}|${provider.model}|${JSON.stringify(options)}|${chunk}`;
+  // not the provider (a run may be finished with another one) and not the target (it only shapes the refine pass)
+  const { target: _t, refineRounds: _r, ...shaping } = options;
+  const cacheKey = (chunk: string) => `${JSON.stringify(shaping)}|${chunk}`;
   const final: (string | null)[] = chunks.map(() => null);
   const partial: string[] = chunks.map(() => "");
   const results: (ChunkResult | null)[] = chunks.map(() => null);
@@ -299,8 +310,9 @@ export async function runPipeline({ input, options, provider, signal: outer, onE
         user: buildVerifyUser(origPlain, unprotect(rewritten, prot.map), keepItems),
         maxTokens: provider.kind === "anthropic" ? 12000 : 1500,
         signal,
+        role: "check",
       }).catch((e) => {
-        if (e instanceof EngineError && (e.code === "aborted" || e.code === "auth")) throw e;
+        if (fatal(e)) throw e;
         return "";
       });
       const parsed = parseJsonReply<{ issues?: VerifyIssue[] }>(v);
@@ -318,17 +330,22 @@ export async function runPipeline({ input, options, provider, signal: outer, onE
           user: buildRepairUser(chunk, rewritten, issues),
           maxTokens: tokenBudget(wordCount(chunk), provider, options.mode),
           signal,
+          role: "check",
+        }).catch((e) => {
+          if (fatal(e)) throw e;
+          return ""; // the rewrite is there: keep it and report what could not be repaired
         }),
       );
+      const found = issues;
+      const missBefore = localMissing();
+      const paraBefore = paraIssue().length > 0;
       if (fixed) {
         rewritten = fixed;
         repaired = true;
       }
       // whatever is still missing after repair is reported, not hidden
-      const found = issues;
-      const missBefore = localMissing();
-      const paraBefore = paraIssue().length > 0;
       issues = [
+        ...(repaired ? [] : found.filter((x) => x.kind !== "protected" && !x.detail.startsWith("The source has"))),
         ...localMissing().map((m) => ({ kind: "protected" as const, detail: m.slice(0, 120) })),
         ...paraIssue().map(() => ({ kind: "structure" as const, detail: "" })),
       ];
@@ -359,8 +376,9 @@ export async function runPipeline({ input, options, provider, signal: outer, onE
             user: buildPolishUser(rewritten, style.issues),
             maxTokens: tokenBudget(wordCount(chunk), provider, options.mode),
             signal,
+            role: "check",
           }).catch((e) => {
-            if (e instanceof EngineError && (e.code === "aborted" || e.code === "auth")) throw e;
+            if (fatal(e)) throw e;
             return ""; // polishing is best-effort
           }),
         );
@@ -386,9 +404,13 @@ export async function runPipeline({ input, options, provider, signal: outer, onE
   await new Promise<void>((resolve, reject) => {
     let next = 0;
     let active = 0;
-    let failed = false;
+    let failed: unknown = null;
     const pump = () => {
-      if (failed) return;
+      if (failed) {
+        // the parts already being written were allowed to finish
+        if (!active) reject(failed);
+        return;
+      }
       if (finished === chunks.length) return resolve();
       while (active < limit && next < chunks.length) {
         const i = next++;
@@ -401,10 +423,16 @@ export async function runPipeline({ input, options, provider, signal: outer, onE
             pump();
           },
           (e) => {
-            if (failed) return;
-            failed = true;
-            ctl.abort();
-            reject(signal.aborted && outer?.aborted ? new EngineError("aborted", "Stopped.") : e);
+            active--;
+            if (!failed) {
+              failed = signal.aborted && outer?.aborted ? new EngineError("aborted", "Stopped.") : e;
+              // used up for today: no new parts, but nothing under way is thrown away
+              if (!(e instanceof EngineError && e.code === "quota")) {
+                ctl.abort();
+                return reject(failed);
+              }
+            }
+            pump();
           },
         );
       }
@@ -437,7 +465,7 @@ export async function refine(args: {
   options: RewriteOptions;
   brief: DocBrief;
   provider: ProviderConfig;
-  chat: (req: PatientRequest) => Promise<string>;
+  chat: Chat;
   scorer: Scorer;
   signal?: AbortSignal;
   emit: (e: PipelineEvent) => void;
@@ -445,13 +473,15 @@ export async function refine(args: {
 }): Promise<string> {
   const { options, brief, provider, chat, scorer, signal, emit } = args;
   let text = args.text;
-  const system = buildRewriteSystem({ ...options, intensity: Math.max(4, options.intensity), keepFormatting: true }, brief) + "\n" + REFINE_TASK;
+  const base = buildRewriteSystem({ ...options, intensity: Math.max(4, options.intensity), keepFormatting: true }, brief) + "\n";
+  // strong models take several paragraphs per request: a free key has few of those a day
+  const perCall = provider.kind === "anthropic" || isGemini(provider.baseUrl) ? 5 : 1;
   const flagAt = Math.max(35, options.target + 20);
   const norm = (s: string) => s.replace(/\s+/g, " ").trim();
   for (let round = 1; round <= Math.max(1, options.refineRounds); round++) {
     emit({ stage: "refining", round, text });
     const scored = await scorer(text, signal).catch((e) => {
-      if (e instanceof EngineError && (e.code === "aborted" || e.code === "auth")) throw e;
+      if (fatal(e)) throw e;
       return null; // no score, no refine
     });
     if (!scored) break;
@@ -467,29 +497,49 @@ export async function refine(args: {
       .sort((a, b) => Math.max(...b.flagged.map((f) => f.score)) - Math.max(...a.flagged.map((f) => f.score)))
       .slice(0, 60);
     if (!work.length) break;
+    const batches: (typeof work)[] = [];
+    let size = 0;
+    for (const w of work) {
+      const n = wordCount(blocks[w.i]);
+      const last = batches[batches.length - 1];
+      if (last && last.length < perCall && size + n <= 600) {
+        last.push(w);
+        size += n;
+      } else {
+        batches.push([w]);
+        size = n;
+      }
+    }
     let next = 0;
     let done = 0;
-    const one = async (w: (typeof work)[number]) => {
+    let usedUp = false;
+    const accept = (w: (typeof work)[number], prot: ReturnType<typeof protect>, raw: string) => {
       const original = blocks[w.i];
-      const prot = protect(original, options.locked);
-      const placeholders = [...prot.text.matchAll(/⟦P\d+⟧/g)].map((m) => m[0]);
-      const raw = await chat({
-        system,
-        user: buildRefineUser(prot.text, w.flagged, blocks[w.i - 1] ?? "", blocks[w.i + 1] ?? ""),
-        maxTokens: tokenBudget(wordCount(original), provider, options.mode),
-        signal,
-      }).catch((e) => {
-        if (e instanceof EngineError && (e.code === "aborted" || e.code === "auth")) throw e;
-        return "";
-      });
       const out = cleanRewrite(raw).replace(/\s*\n\s*\n\s*/g, " ").trim();
-      done++;
-      if (!out || placeholders.some((p) => !out.includes(p))) return;
+      if (!out || [...prot.text.matchAll(/⟦P\d+⟧/g)].some((m) => !out.includes(m[0]))) return;
       const plain = unprotect(out, prot.map);
       const ratio = wordCount(plain) / Math.max(1, wordCount(original));
       if (ratio < 0.7 || ratio > 1.45) return;
       if (missingItems(plain, mustKeep(original, [...brief.keep, ...options.locked]), []).length) return;
       blocks[w.i] = plain;
+    };
+    const run = async (batch: typeof work) => {
+      const items = batch.map((w) => ({ w, prot: protect(blocks[w.i], options.locked) }));
+      const many = items.length > 1;
+      const asked = items.map(({ w, prot }) => ({ paragraph: prot.text, flagged: w.flagged, before: blocks[w.i - 1] ?? "", after: blocks[w.i + 1] ?? "" }));
+      const raw = await chat({
+        system: base + (many ? REFINE_MANY_TASK : REFINE_TASK),
+        user: many ? buildRefineManyUser(asked) : buildRefineUser(asked[0].paragraph, asked[0].flagged, asked[0].before, asked[0].after),
+        maxTokens: tokenBudget(batch.reduce((a, w) => a + wordCount(blocks[w.i]), 0), provider, options.mode),
+        signal,
+      }).catch((e) => {
+        if (fatal(e)) throw e;
+        if (e instanceof EngineError && e.code === "quota") usedUp = true; // nothing more to be had today
+        return "";
+      });
+      done += batch.length;
+      const parts = many ? parseMany(raw) : null;
+      items.forEach(({ w, prot }, k) => accept(w, prot, parts ? (parts.get(k + 1) ?? "") : raw));
       emit({ stage: "refining", round, score: scored.score, chunk: done, totalChunks: work.length, text: blocks.join("\n\n") });
     };
     await new Promise<void>((resolve, reject) => {
@@ -497,11 +547,11 @@ export async function refine(args: {
       let failed = false;
       const pump = () => {
         if (failed) return;
-        if (next >= work.length && active === 0) return resolve();
-        while (active < args.limit() && next < work.length) {
-          const w = work[next++];
+        if ((usedUp || next >= batches.length) && active === 0) return resolve();
+        while (!usedUp && active < args.limit() && next < batches.length) {
+          const b = batches[next++];
           active++;
-          one(w).then(
+          run(b).then(
             () => {
               active--;
               pump();
@@ -516,8 +566,16 @@ export async function refine(args: {
       pump();
     });
     text = blocks.join("\n\n");
+    if (usedUp) break;
   }
   return text;
+}
+
+/** The paragraphs of a reply to buildRefineManyUser, by number. */
+function parseMany(raw: string): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const m of stripThinking(raw).matchAll(/<p\s+id="?(\d+)"?\s*>([\s\S]*?)<\/p>/gi)) out.set(Number(m[1]), m[2].trim());
+  return out;
 }
 
 /** Three alternatives for one sentence or paragraph, in context. */

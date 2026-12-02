@@ -41,8 +41,13 @@ export function useDetection(input: string, output: string, lang: Lang, streamin
   };
 
   /** Scores a text for the refine pass: the model judge plus every detector switched on. */
+  const lastScore = useRef<Full | null>(null);
   const score = useCallback(
-    (text: string, signal?: AbortSignal) => detect(text, { lang, ...sources(true), signal }),
+    async (text: string, signal?: AbortSignal) => {
+      const result = await detect(text, { lang, ...sources(true), signal });
+      lastScore.current = { text, result };
+      return result;
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [lang],
   );
@@ -60,7 +65,10 @@ export function useDetection(input: string, output: string, lang: Lang, streamin
         for (const k of ["input", "output"] as const) {
           const text = texts[k];
           if (!text?.trim()) continue;
-          next[k] = { text, result: await detect(text, { lang, llm, external, post, signal: ctl.signal }) };
+          // the refine pass may just have rated this very text: that is a dozen requests not to repeat
+          const same = opts.judge && lastScore.current?.text === text && !lastScore.current.result.partial ? lastScore.current.result : null;
+          lastScore.current = null;
+          next[k] = { text, result: same ?? (await detect(text, { lang, llm, external, post, signal: ctl.signal })) };
         }
         if (!ctl.signal.aborted) setFull((f) => ({ ...f, ...next }));
       } catch (e) {

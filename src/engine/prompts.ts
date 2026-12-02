@@ -331,6 +331,15 @@ export const REFINE_TASK = `
 ## Task for this request
 You receive ONE paragraph of an already rewritten text and the sentences in it that an AI detector still flags, each with the reason. Rewrite the paragraph so it reads as written by a person: rebuild the flagged sentences completely (different structure, different openings, less predictable but precise wording, merge or split them), and adjust the sentences around them only as much as the flow needs. Keep the same language, register, facts, numbers, names, citations and tokens like ⟦P0⟧ exactly. Do not add information. Return ONLY the new paragraph, as one paragraph.`;
 
+export const REFINE_MANY_TASK = `
+## Task for this request
+You receive several separate paragraphs of an already rewritten text, each with the sentences in it that an AI detector still flags and the reason. Rewrite each paragraph so it reads as written by a person: rebuild the flagged sentences completely (different structure, different openings, less predictable but precise wording, merge or split them), and adjust the sentences around them only as much as the flow needs. Treat every paragraph on its own: never move anything from one to another, and don't give them the same shape. Keep the same language, register, facts, numbers, names, citations and tokens like ⟦P0⟧ exactly. Do not add information.
+Return ONLY the new paragraphs, every one of them, each as a single paragraph wrapped in its own number: <p id="1">…</p>`;
+
+export function buildRefineManyUser(list: { paragraph: string; flagged: { text: string; score: number; reason?: string }[]; before: string; after: string }[]): string {
+  return list.map((x, i) => `<item id="${i + 1}">\n${buildRefineUser(x.paragraph, x.flagged, x.before.slice(-250), x.after.slice(0, 250))}\n</item>`).join("\n\n");
+}
+
 export function buildRefineUser(paragraph: string, flagged: { text: string; score: number; reason?: string }[], before: string, after: string): string {
   const list = flagged.map((f) => `- (${f.score}%) "${f.text}"${f.reason ? ` — ${f.reason}` : ""}`).join("\n");
   return `<context_before>\n${before.slice(-600)}\n</context_before>\n<paragraph>\n${paragraph}\n</paragraph>\n<context_after>\n${after.slice(0, 600)}\n</context_after>\n<flagged_sentences>\n${list}\n</flagged_sentences>`;
