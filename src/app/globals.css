@@ -560,7 +560,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .update-text { flex: 1 1 200px; min-width: 0; display: grid; gap: 8px; }
 .update-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .update-actions .btn { height: 34px; }
-@media (max-width: 767px) { .update-bar { margin: 0 12px 8px; } }
+@media (max-width: 767px) { .update-bar { margin: 0 12px 8px; } .update-actions .btn { height: 44px; min-width: 44px; } }
 
 /* first run: paste a free Gemini key right here, then the other ways to connect a model */
 .start-steps { margin: 0; padding-inline-start: 1.3em; display: grid; gap: 4px; font-size: 14px; color: var(--ink-2); }

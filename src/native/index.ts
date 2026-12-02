@@ -123,49 +123,74 @@ export async function hideSplash() {
 /* ---------- in-app updates (Android APK from GitHub Releases) ---------- */
 
 interface AppUpdatePlugin {
-  info(): Promise<{ fromStore: boolean; canInstall: boolean }>;
-  download(o: { url: string }): Promise<{ bytes: number }>;
-  install(): Promise<{ needsPermission: boolean }>;
+  info(o: { version?: string }): Promise<{ fromStore: boolean; canInstall: boolean; ready: boolean }>;
+  download(o: { url: string; version: string; sha256?: string }): Promise<{ bytes: number }>;
+  install(o: { version: string }): Promise<{ needsPermission: boolean }>;
   addListener(event: "progress", cb: (d: { percent: number }) => void): Promise<{ remove: () => void }>;
 }
 
-async function appUpdate(): Promise<AppUpdatePlugin | null> {
+/**
+ * A plugin of the native shell, wrapped in an object on purpose. A Capacitor plugin answers to every property
+ * name, `then` included, so an async function that returns one bare never resolves: `await` takes it for a
+ * promise. (That is why updates never showed up on Android up to 1.5.0.)
+ */
+async function nativePlugin<T>(name: string): Promise<{ plugin: T }> {
+  const { registerPlugin } = await import("@capacitor/core");
+  let w = registered.get(name);
+  if (!w) registered.set(name, (w = { plugin: registerPlugin<T>(name) }));
+  return w as { plugin: T };
+}
+const registered = new Map<string, { plugin: unknown }>(); // Capacitor warns about registering one twice
+
+async function appUpdate(): Promise<{ plugin: AppUpdatePlugin } | null> {
   const c = cap();
   if (!c?.isNativePlatform() || c.getPlatform() !== "android") return null;
-  const { registerPlugin } = await import("@capacitor/core");
-  return registerPlugin<AppUpdatePlugin>("AppUpdate");
+  return nativePlugin<AppUpdatePlugin>("AppUpdate");
 }
 
-/** Can this Android copy update itself? False on iOS, the web, and Google Play installs (Play updates them). */
-export async function androidCanSelfUpdate(): Promise<boolean> {
+/** Why an update could not be downloaded: "signature" means this copy was installed with another key. */
+export type UpdateError = "network" | "hash" | "signature" | "old";
+
+/**
+ * Can this Android copy update itself (false on iOS, the web, and Google Play installs: Play updates them),
+ * and is `version` already downloaded?
+ */
+export async function androidUpdateInfo(version?: string): Promise<{ self: boolean; canInstall: boolean; ready: boolean }> {
   try {
-    const p = await appUpdate();
-    if (!p) return false;
-    return !(await p.info()).fromStore;
+    const u = await appUpdate();
+    if (!u) return { self: false, canInstall: false, ready: false };
+    const i = await u.plugin.info({ version });
+    return { self: !i.fromStore, canInstall: i.canInstall, ready: !!i.ready };
   } catch {
-    return false; // an older native shell without the plugin
+    return { self: false, canInstall: false, ready: false }; // an older native shell without the plugin
   }
 }
 
-/** Downloads the APK (progress 0–100), then opens Android's installer. "permission": the user must allow installs first. */
-export async function androidUpdate(url: string, onProgress: (pct: number) => void): Promise<"installing" | "permission"> {
-  const p = await appUpdate();
-  if (!p) throw new Error("unsupported");
-  const h = await p.addListener("progress", (d) => onProgress(d.percent));
+/** Downloads and checks the APK (progress 0–100). Resolves at once when it is already there. */
+export async function androidDownload(o: { url: string; version: string; sha256?: string }, onProgress: (pct: number) => void): Promise<"ready" | UpdateError> {
+  const u = await appUpdate();
+  if (!u) return "network";
+  const h = await u.plugin.addListener("progress", (d) => onProgress(d.percent));
   try {
-    await p.download({ url });
+    await u.plugin.download(o);
+    return "ready";
+  } catch (e) {
+    const code = (e as { code?: string })?.code;
+    return code === "signature" || code === "hash" || code === "old" ? code : "network";
   } finally {
     h.remove();
   }
-  const r = await p.install();
-  return r.needsPermission ? "permission" : "installing";
 }
 
-/** After the user allowed installs in Android settings: open the installer for the APK already downloaded. */
-export async function androidInstallDownloaded(): Promise<"installing" | "permission"> {
-  const p = await appUpdate();
-  if (!p) throw new Error("unsupported");
-  return (await p.install()).needsPermission ? "permission" : "installing";
+/** Opens Android's installer. "permission": the user is in Android's settings, allowing Insan to install first. */
+export async function androidInstall(version: string): Promise<"installing" | "permission" | "missing"> {
+  const u = await appUpdate();
+  if (!u) return "missing";
+  try {
+    return (await u.plugin.install({ version })).needsPermission ? "permission" : "installing";
+  } catch {
+    return "missing";
+  }
 }
 
 /* ---------- "Humanize with Insan" from another app's text-selection menu (Android) ---------- */
@@ -175,16 +200,13 @@ interface ProcessTextPlugin {
   finish(o: { text?: string }): Promise<void>;
 }
 
-async function processTextPlugin() {
-  const { registerPlugin } = await import("@capacitor/core");
-  return registerPlugin<ProcessTextPlugin>("ProcessText");
-}
+const processText = () => nativePlugin<ProcessTextPlugin>("ProcessText");
 
 /** The text selected in another app, when Insan was opened from its selection menu; otherwise null. */
 export async function getProcessText(): Promise<{ text: string; readOnly: boolean } | null> {
   if (!isNative()) return null;
   try {
-    const r = await (await processTextPlugin()).get();
+    const r = await (await processText()).plugin.get();
     return r.text?.trim() ? { text: r.text, readOnly: r.readOnly } : null;
   } catch {
     return null;
@@ -194,7 +216,7 @@ export async function getProcessText(): Promise<{ text: string; readOnly: boolea
 /** Return to the other app: with `text`, it replaces the selection there; without, nothing changes. */
 export async function finishProcessText(text?: string) {
   try {
-    await (await processTextPlugin()).finish(text === undefined ? {} : { text });
+    await (await processText()).plugin.finish(text === undefined ? {} : { text });
   } catch {}
 }
 

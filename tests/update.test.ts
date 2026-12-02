@@ -33,6 +33,19 @@ test("release parsing keeps only this repo's own assets", () => {
   assert.equal(parseRelease(null), null);
 });
 
+test("release parsing reads GitHub's SHA-256 of each file", () => {
+  const sha = "a1".repeat(32);
+  const r = parseRelease({
+    tag_name: "v1.3.0",
+    assets: [
+      { name: "Insan-1.3.0-android.apk", browser_download_url: dl + "Insan-1.3.0-android.apk", digest: "sha256:" + sha.toUpperCase() },
+      { name: "Insan-Setup-1.3.0.exe", browser_download_url: dl + "Insan-Setup-1.3.0.exe", digest: "md5:abc" },
+    ],
+  });
+  assert.equal(r?.apkSha, sha);
+  assert.equal(r?.exeSha, undefined);
+});
+
 test("only local endpoints skip the key", () => {
   assert.equal(isLocalEndpoint("http://localhost:11434/v1"), true);
   assert.equal(isLocalEndpoint("http://127.0.0.1:1234/v1"), true);
