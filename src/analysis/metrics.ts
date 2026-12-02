@@ -19,18 +19,21 @@ export const AI_PHRASES: Record<Lang, string[]> = {
     "stands? as a", "serves? as a (?:testament|reminder)", "dive (?:deep|deeper) into", "a deep dive", "rich (?:history|tapestry)", "vibrant", "bustling", "meticulous(?:ly)?",
     "pav(?:e|es|ed|ing) the way", "sh(?:ed|eds|edding) (?:new )?light on", "a (?:wide|broad|diverse) (?:range|array|variety) of", "(?:its|their|the) full potential",
     "in an (?:era|age) (?:of|where)", "it goes beyond", "not merely", "in the ever", "a crucial (?:step|component|aspect)",
+    "efficient and effective", "this (?:chapter|section) (?:aims|seeks) to", "innovative solution",
   ],
   fr: [
     "dans un monde en (?:constante |perpétuelle )?évolution", "à l'ère du numérique", "il est (?:important|essentiel|crucial) de (?:noter|souligner|rappeler)",
     "il convient de (?:noter|souligner)", "en conclusion", "en somme", "en définitive", "de plus,", "en outre", "par ailleurs", "joue un rôle (?:clé|crucial|essentiel|majeur|primordial)",
     "non seulement .{3,60}? mais (?:aussi|également)", "véritable", "incontournable", "primordial", "au cœur de", "paysage", "naviguer dans", "levier",
     "s'inscrit dans", "favoris(?:e|er|ant)", "un large éventail", "une myriade", "plonger dans", "force est de constater", "il va sans dire",
+    "il est à noter que", "efficace et efficient", "une solution innovante", "ce chapitre a pour (?:objectif|but) de",
   ],
   ar: [
     "تجدر الإشارة إلى", "(?:و)?من الجدير بالذكر", "جدير بالذكر", "لا يخفى على أحد", "في عالمنا (?:المتسارع|اليوم|المعاصر)", "في عصرنا (?:الحالي|الحاضر|الراهن)",
     "في ظل", "يلعب دور(?:اً|ا)", "تلعب دور(?:اً|ا)", "دور(?:اً|ا) (?:محوري(?:اً|ا)|حيوي(?:اً|ا)|بارز(?:اً|ا))", "بالإضافة إلى ذلك", "علاوة على ذلك", "فضلاً عن ذلك",
     "ليس فقط .{2,50}? بل (?:أيضاً|أيضا)", "بشكل كبير", "بشكل عام", "ختام(?:اً|ا)،? يمكن القول", "في نهاية المطاف", "في نهاية اليوم", "على الجانب الآخر", "نسيج", "آفاق(?:اً|ا)? واسعة", "يُعدّ من أهم", "يعد من أهم",
     "في عصرنا المتسارع", "عالمنا المتسارع", "ضرورة حتمية", "لم (?:يعد|تعد) (?:مجرد )?خيار(?:اً|ا)", "حجر الزاوية", "مما لا شك فيه", "لا شك أن", "في هذا السياق", "يمكن القول (?:إن|بأن)", "على حد سواء",
+    "وفي هذا الإطار", "حلول(?:اً|ا)? مبتكرة", "بشكل فعّ?ال", "يهدف هذا الفصل إلى",
   ],
 };
 

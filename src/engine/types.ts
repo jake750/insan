@@ -14,10 +14,12 @@ export type Mode =
   | "storytelling"
   | "technical"
   | "marketing"
-  | "conversational";
+  | "conversational"
+  | "thesis";
 
 export const MODES: Mode[] = [
   "standard",
+  "thesis",
   "fluent",
   "academic",
   "formal",
@@ -84,6 +86,12 @@ export interface RewriteOptions {
   verify: boolean;
   /** Local style check after each chunk; a targeted polish pass fixes any tells it finds. */
   polish: boolean;
+  /**
+   * Target AI score (0–100). After the rewrite, paragraphs whose sentences still score above it are
+   * rewritten again (up to `refineRounds` rounds) until the whole text is under it. 0 = off.
+   */
+  target: number;
+  refineRounds: number;
 }
 
 export const DEFAULT_OPTIONS: RewriteOptions = {
@@ -100,6 +108,8 @@ export const DEFAULT_OPTIONS: RewriteOptions = {
   keepFormatting: true,
   verify: true,
   polish: true,
+  target: 15,
+  refineRounds: 2,
 };
 
 export type ProviderKind = "anthropic" | "openai";
@@ -123,9 +133,22 @@ export interface ProviderConfig {
 /** Google's OpenAI-compatible Gemini endpoint; a free key comes from Google AI Studio in about a minute. */
 export const GEMINI = { baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-flash-latest", keyUrl: "https://aistudio.google.com/apikey" } as const;
 
+/** A Gemini key inside some text: "AQ.…" auth keys (AI Studio since May 2026) and the older "AIza…" keys. */
+export const findGeminiKey = (s: string | null | undefined) => s?.match(/AIza[0-9A-Za-z_-]{35}|\bAQ\.[0-9A-Za-z_-]{30,}/)?.[0] ?? null;
+
+export const isGemini = (baseUrl: string) => baseUrl.trim().toLowerCase().startsWith(GEMINI.baseUrl);
+
 /** Words per chunk: Claude and Gemini keep a long context well, so they get bigger chunks (fewer seams, fewer calls). */
 export const chunkWords = (p: Pick<ProviderConfig, "kind" | "baseUrl">) =>
-  p.kind === "anthropic" || p.baseUrl.trim().toLowerCase().startsWith(GEMINI.baseUrl) ? 900 : 450;
+  p.kind === "anthropic" || isGemini(p.baseUrl) ? 900 : 450;
+
+/**
+ * Chunks rewritten at the same time. Cloud models answer several requests at once, so long reports finish
+ * 2–3× faster; Gemini's free tier allows about 10 requests a minute, so it gets 2; a local model gets 1.
+ * A rate-limit answer drops the run to one chunk at a time (see pipeline.ts).
+ */
+export const chunkConcurrency = (p: Pick<ProviderConfig, "kind" | "baseUrl">) =>
+  p.kind === "anthropic" ? 3 : isLocalEndpoint(p.baseUrl) ? 1 : isGemini(p.baseUrl) ? 2 : 3;
 
 /** Local servers (Ollama, LM Studio) work without an API key. */
 export const isLocalEndpoint = (baseUrl: string) => /\/\/(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(baseUrl.trim() + "/");
@@ -173,7 +196,7 @@ export interface ChunkResult {
   kept?: string[];
 }
 
-export type PipelineStage = "analyzing" | "rewriting" | "polishing" | "verifying" | "repairing" | "done";
+export type PipelineStage = "analyzing" | "rewriting" | "polishing" | "verifying" | "repairing" | "refining" | "done";
 
 export interface PipelineEvent {
   stage: PipelineStage;
@@ -184,6 +207,13 @@ export interface PipelineEvent {
   brief?: DocBrief;
   issues?: VerifyIssue[];
   note?: string;
+  /** chunks finished so far (chunks run in parallel, so `chunk` alone is not a progress count) */
+  done?: number;
+  /** refine pass: round number and the score that triggered it */
+  round?: number;
+  score?: number;
+  /** seconds the pipeline is waiting for the provider's rate limit to reset */
+  waitSec?: number;
 }
 
 /** Normalised provider error so the UI can show a designed state for each. */

@@ -47,7 +47,9 @@ export const IconShare = make(<><path d="M10 12.5V3.5M6.5 7 10 3.5 13.5 7" /><pa
 export const IconFlame = make(<path d="M10 17c3 0 5-2 5-5 0-3.5-3-5-3.5-8.5C9 5.5 7.5 7.5 8 10c-1-.5-1.5-1.5-1.5-2.5C5.5 8.5 5 10 5 12c0 3 2 5 5 5Z" />);
 export const IconInstall = make(<><rect x="5.5" y="2.5" width="9" height="15" rx="2" /><path d="M10 6.5v6M7.5 10 10 12.5 12.5 10" /></>);
 export const IconOffline = make(<><path d="M3 3l14 14" /><path d="M5.5 8.6A7 7 0 0 1 9 7.1M14.5 8.6A7 7 0 0 0 12.6 7.5M7.5 11.5a3.5 3.5 0 0 1 3.4-1M10 15h.01" /></>);
-export const IconGlobe = make(<><circle cx="10" cy="10" r="7" /><path d="M3 10h14M10 3c2 2.2 2.8 4.5 2.8 7s-.8 4.8-2.8 7c-2-2.2-2.8-4.5-2.8-7S8 5.2 10 3Z" /></>);
+export const IconClipboard = make(<><rect x="5" y="4" width="10" height="13" rx="1.5" /><path d="M8 4V3h4v1M8 9h4M8 12h3" /></>);
+export const IconFile = make(<><path d="M5.5 2.5h6l3.5 3.5v11.5h-9.5z" /><path d="M11.5 2.5V6H15" /><path d="M8 10.5h4.5M8 13.5h4.5" /></>);
+export const IconGlobe =make(<><circle cx="10" cy="10" r="7" /><path d="M3 10h14M10 3c2 2.2 2.8 4.5 2.8 7s-.8 4.8-2.8 7c-2-2.2-2.8-4.5-2.8-7S8 5.2 10 3Z" /></>);
 
 /** The living line: flat like a machine, then the uneven pulse of a person. Same path as public/icon.svg. */
 export const LIVING_LINE = "M5 18H9C11 18 11 11 13 11C15 11 15 23 17.5 23C20 23 20 14 22 14C24 14 24 18 27 18";

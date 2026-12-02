@@ -24,6 +24,21 @@ allprojects {
     }
 }
 
+// Some plugins (Filesystem) ask for JDK 21 exactly. When Gradle runs on a newer JDK, build them with that one,
+// still compiling for Java 21. On JDK 21 (CI) nothing changes.
+def jdk = JavaVersion.current().majorVersion.toInteger()
+if (jdk > 21) {
+    subprojects {
+        afterEvaluate { p ->
+            if (p.plugins.hasPlugin('org.jetbrains.kotlin.android')) {
+                p.kotlin.jvmToolchain(jdk)
+                def target = p.kotlin.getClass().classLoader.loadClass('org.jetbrains.kotlin.gradle.dsl.JvmTarget')
+                p.kotlin.compilerOptions.jvmTarget.set(target.fromTarget('21'))
+            }
+        }
+    }
+}
+
 task clean(type: Delete) {
     delete rootProject.buildDir
 }

@@ -1,5 +1,6 @@
 // LLM judge: asks the user's own model to rate each sentence for AI-likeness.
 // It uses the same key and provider as the rewriter; nothing new is sent anywhere else.
+import { patient } from "../engine/pipeline";
 import { makeChat, parseJsonReply } from "../engine/providers";
 import type { ProviderConfig } from "../engine/types";
 
@@ -17,7 +18,7 @@ Anchors:
 - 51–80: probably AI — stock phrases, tidy connectors (Moreover, Furthermore, De plus, علاوة على ذلك), vague abstraction, balanced lists of three, hedging.
 - 81–100: almost certainly AI — several tells at once, generic summary, "In conclusion"-style wrap-ups.
 
-Judge the writing, not the topic. Do not rewrite anything.
+Judge the writing, not the topic. A formal, academic or technical register is not by itself a sign of AI: for a report or thesis, ask whether a capable student or professional would plausibly write the sentence this way (specific, with their own choices and reasons) or whether it is the generic, evenly balanced phrasing chatbots produce. Do not rewrite anything.
 Reply with JSON only, no prose, exactly in this shape:
 {"overall": <0-100>, "sentences": [{"i": <number>, "score": <0-100>, "reason": "<one short line naming the tell, in the same language as the text>"}]}`;
 
@@ -28,18 +29,45 @@ export function buildJudgeUser(sentences: string[], lang?: string): string {
   return `Rate these sentences. They are consecutive parts of one text.${name ? ` Write every reason in ${name}.` : ""}\n\n${sentences.map((s, i) => `${i + 1}. ${s}`).join("\n")}`;
 }
 
-const MAX_SENTENCES = 120;
+/** Sentences per judge call; long reports are rated in several calls (two at a time) and averaged by sentence count. */
+const BATCH = 100;
+/** Hard cap so one check of a huge document can't run up dozens of calls. */
+const MAX_SENTENCES = 1200;
 
-export async function judge(sentences: string[], provider: ProviderConfig, signal?: AbortSignal, lang?: string): Promise<{ score: number; sentences: { text: string; score: number; reason?: string }[] }> {
-  const chat = makeChat(provider);
-  const list = sentences.slice(0, MAX_SENTENCES);
-  const raw = await chat({
-    system: JUDGE_SYSTEM,
-    user: buildJudgeUser(list, lang),
-    maxTokens: provider.kind === "anthropic" ? 16000 : Math.max(800, list.length * 60),
-    signal,
-  });
-  return parseJudge(raw, list);
+type Judged = { score: number; sentences: { text: string; score: number; reason?: string }[] };
+
+export async function judge(sentences: string[], provider: ProviderConfig, signal?: AbortSignal, lang?: string): Promise<Judged> {
+  // waits out rate limits (free tiers): a long check should not give up halfway
+  const chat = patient(makeChat(provider), { signal });
+  const all = sentences.slice(0, MAX_SENTENCES);
+  const batches: string[][] = [];
+  for (let i = 0; i < all.length; i += BATCH) batches.push(all.slice(i, i + BATCH));
+  const one = async (list: string[]) => {
+    const raw = await chat({
+      system: JUDGE_SYSTEM,
+      user: buildJudgeUser(list, lang),
+      maxTokens: provider.kind === "anthropic" ? 16000 : Math.max(800, list.length * 60),
+      signal,
+    });
+    return parseJudge(raw, list);
+  };
+  const out: (Judged | null)[] = batches.map(() => null);
+  let next = 0;
+  const worker = async () => {
+    while (next < batches.length) {
+      const k = next++;
+      // one failed batch should not sink the whole rating: it is skipped and the rest averaged
+      out[k] = await one(batches[k]).catch((e) => {
+        if (signal?.aborted || batches.length === 1) throw e;
+        return null;
+      });
+    }
+  };
+  await Promise.all([worker(), worker()]);
+  const ok = out.map((r, k) => (r ? { r, n: batches[k].length } : null)).filter((x): x is { r: Judged; n: number } => !!x);
+  if (!ok.length) throw new Error("The model did not return a usable rating.");
+  const n = ok.reduce((a, x) => a + x.n, 0);
+  return { score: Math.round(ok.reduce((a, x) => a + x.r.score * x.n, 0) / n), sentences: ok.flatMap((x) => x.r.sentences) };
 }
 
 /** Strict-ish parse of the judge reply; throws when there is nothing usable. */

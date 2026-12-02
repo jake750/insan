@@ -7,6 +7,7 @@ import { useStore } from "./store";
 import { STYLE_MIN_WORDS, learnStyle } from "../engine/fingerprint";
 import { EngineError } from "../engine/types";
 import { wordCount } from "../engine/text";
+import { XSTRINGS } from "./strings-x";
 
 const lines = (s: string) => s.split("\n").map((l) => l.trim()).filter(Boolean);
 
@@ -147,6 +148,29 @@ export function TunePanel({ t, ui, onClose, embedded }: { t: Strings; ui: UILang
           <input type="checkbox" checked={options.polish} onChange={(e) => setOptions({ polish: e.target.checked })} />
           <span>{t.polishPass}</span>
         </label>
+
+        <section className="target-box">
+          <h3>
+            {XSTRINGS[ui].targetTitle}
+            <b className="target-val" data-off={options.target === 0 || undefined}>{options.target === 0 ? XSTRINGS[ui].targetOff : `< ${options.target}%`}</b>
+          </h3>
+          <input
+            type="range"
+            min={0}
+            max={40}
+            step={5}
+            value={options.target}
+            aria-label={XSTRINGS[ui].targetTitle}
+            aria-valuetext={options.target === 0 ? XSTRINGS[ui].targetOff : `${options.target}%`}
+            onChange={(e) => setOptions({ target: Number(e.target.value) })}
+            style={{ width: "100%", accentColor: "var(--brand)" }}
+          />
+          <label className="slider-row" style={{ marginTop: 6 }}>
+            <span>{XSTRINGS[ui].rounds}</span>
+            <input type="range" min={1} max={3} step={1} value={options.refineRounds} disabled={options.target === 0} aria-valuetext={String(options.refineRounds)} onChange={(e) => setOptions({ refineRounds: Number(e.target.value) })} />
+          </label>
+          <p className="help">{fmt(XSTRINGS[ui].targetHelp, { r: options.refineRounds })}</p>
+        </section>
 
         <section>
           <h3>{t.presets}</h3>

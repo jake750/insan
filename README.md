@@ -53,7 +53,7 @@ Other scripts:
 
 ## Add a model key
 
-**Free, in about a minute (Gemini).** On first start Insan asks for a key on the main screen. Open Google AI Studio (https://aistudio.google.com/apikey), sign in with a Google account, press *Create API key*, then paste the key and press **Start**. Insan uses Google's OpenAI-compatible endpoint with `gemini-flash-latest`. On the free tier Google may use what you send to improve its models, so use a paid key or another provider for private text. Settings → *OpenAI-compatible* → *Gemini (free key)* sets up the same thing.
+**Free, in about a minute (Gemini), without leaving Insan.** On first start the main screen has one button, **Get my free key**. Google AI Studio (https://aistudio.google.com/apikey) opens over the app (an in-app browser tab on Android/iOS, a popup window on a computer), you sign in with Google, press *Create API key* and *Copy*, and close the page. Insan reads the key from the clipboard as soon as you are back, checks it with one tiny request, saves it and is ready: nothing to type or paste. On a computer whose browser hasn't allowed clipboard reading yet, one tap on **Paste** does it. Pasting the key by hand still works. Insan uses Google's OpenAI-compatible endpoint with `gemini-flash-latest`. On the free tier Google may use what you send to improve its models, so use a paid key or another provider for private text. Settings → *OpenAI-compatible* → *Gemini (free key)* sets up the same thing. Both key formats work: the `AQ.…` auth keys AI Studio has created since May 2026 and the older `AIza…` keys. Insan calls Google's own API (`x-goog-api-key`) and falls back to the OpenAI-compatible route if Google refuses the key there.
 
 There is no keyless mode. The free keyless services we looked at protect browser access with a CAPTCHA (Cloudflare Turnstile), and Insan does not work around that.
 
@@ -104,7 +104,8 @@ Any Node host works too: `npm run build && npm start`.
 src/
   engine/
     prompts.ts      ← every prompt, one guide per mode, AI-pattern lists. Tune here.
-    pipeline.ts     ← analyse → chunk → rewrite (streamed) → verify → repair → polish
+    pipeline.ts     ← analyse → chunk → rewrite (streamed, parallel) → verify → repair → polish → refine
+    docx.ts         ← reads a .docx into rewritable text and writes the rewrite back into the same file
     style.ts        ← local style check that names leftover tells for the polish pass
     text.ts         ← language detection, protected items, paragraph-aware chunking
     providers.ts    ← Anthropic SDK (browser) + OpenAI-compatible streaming, error mapping
@@ -118,16 +119,20 @@ src/
 ```
 
 1. **Analyse.** The language is detected locally. Code, URLs, emails and citations such as `[3]` or `(Smith, 2020)` are swapped for opaque placeholders (`⟦P0⟧`), so the model never sees them and cannot alter them. A short model call returns the register, the domain, names and terms to keep, and terminology notes. Any "keep" item that is not literally in the source is dropped.
-2. **Rewrite.** The text is split at paragraph boundaries. Fenced code stays whole and headings travel with the paragraph that follows them. Chunks are about 900 words for Claude and Gemini and 450 for other models (small local ones especially). Each chunk gets the same system prompt plus the last two rewritten paragraphs, so tone and terms stay consistent. Output streams live.
+2. **Rewrite.** The text is split at paragraph boundaries. Fenced code stays whole and headings travel with the paragraph that follows them. Chunks are about 900 words for Claude and Gemini and 450 for other models (small local ones especially). Each chunk gets the same system prompt plus the last two rewritten paragraphs, so tone and terms stay consistent. Output streams live. Headings the model drops or mangles are put back by code (in Report / thesis mode they always stay as written), and a reply that mostly copies the source is asked for once more.
 3. **Verify.** A local check confirms that every number (Arabic-Indic digits included), quotation, locked term and placeholder survived. A second model pass compares original and rewrite and reports anything *added*, *lost*, *changed* or *protected*.
 4. **Repair.** If any issue is found, a minimal-edit repair pass fixes only those points. Whatever the local check still finds missing after repair is shown to you, never hidden. A badge after every rewrite says *Meaning kept*; tap it to see exactly what was found and fixed, what still needs your eye, and which numbers, names and quotes were checked.
-5. **Polish.** Runs last, so the repair pass can't bring tells back. A local check (`src/engine/style.ts`, no network) looks at each rewritten part for stock phrases, stock connectors at the start of sentences, flat sentence rhythm (lengths that barely vary) and two sentences in a row starting with the same word. If it finds any, a short model call (at most two rounds) gets the exact list ("replace \"Moreover\"", "sentences are 15, 16, 15, 17 words: vary them") and fixes only those. The polished version is kept only if it keeps every placeholder, stays within 75–135% of the length loses no protected item and has fewer tells; otherwise the first rewrite stays. Turn it off in Tune → *Style polish*.
+5. **Polish.** Runs after repair, so the repair pass can't bring tells back. A local check (`src/engine/style.ts`, no network) looks at each rewritten part for stock phrases, stock connectors at the start of sentences, flat sentence rhythm (lengths that barely vary) and two sentences in a row starting with the same word. If it finds any, a short model call (at most two rounds) gets the exact list ("replace \"Moreover\"", "sentences are 15, 16, 15, 17 words: vary them") and fixes only those. The polished version is kept only if it keeps every placeholder, stays within 75–135% of the length loses no protected item and has fewer tells; otherwise the first rewrite stays. Turn it off in Tune → *Style polish*.
+6. **Refine (target AI score).** When the whole text is done, it is scored by your model acting as a judge (sentence by sentence, about 100 sentences per call) plus any external detector you switched on. Paragraphs whose sentences still score above max(35, target + 20) are rewritten again with the reasons the judge gave, and each new paragraph is kept only if it lost no number, name, quote or protected item and stayed within 70–145% of its length. This repeats until the score is at or under the target (Tune → *Target AI score*, default 15%) or after 1–3 rounds. It is skipped for local models (too slow). No tool can promise a given score on Turnitin, Compilatio or GPTZero; this is the closest Insan can measure.
+
+**Long documents.** Cloud models rewrite several parts at once (3 for Claude, OpenAI and OpenRouter, 2 for Gemini's free tier, 1 for a local model), so a 60-page report takes minutes, not an hour. When the provider answers with a rate limit, Insan waits what it asks (the countdown is shown) and continues by itself, one part at a time from then on; overloaded and network errors are retried with backoff. If a run still fails, **Retry** reuses every part that was already finished. The screen stays on during the run, and the tab title says when it is done.
 
 ### Tuning the prompts
 
 Open `src/engine/prompts.ts`:
 
-- `MODE_GUIDES`: one paragraph per mode (14 modes).
+- `MODE_GUIDES`: one paragraph per mode (15 modes).
+- `REFINE_TASK` / `buildRefineUser()`: the refine pass that rewrites the paragraphs a detector still flags.
 - `ARABIC_RULES`: MSA grammar, spelling and punctuation rules added whenever the output is Arabic (not for casual dialect).
 - `POLISH_SYSTEM`: the targeted fix-up pass.
 - `INTENSITY`: what each step of the Light touch → Full rewrite slider allows.
@@ -140,7 +145,7 @@ The local stock-phrase detector, which feeds the report and the highlighting, ha
 ## Features
 
 **Options**
-- 14 modes: Standard, Fluent, Academic, Formal, Casual, Creative, Simple, Expand, Shorten, Persuasive, Story, Technical, Marketing, Conversational.
+- 15 modes: Standard, **Report / thesis** (PFE, mémoire, internship report: the student's own voice, first person plural for their own work, concrete tools and numbers, no textbook openings), Fluent, Academic, Formal, Casual, Creative, Simple, Expand, Shorten, Persuasive, Story, Technical, Marketing, Conversational.
 - Intensity slider; tone sliders for formality, warmth, confidence and emotion; reading level from grade 6 to expert.
 - Audience field; *Your style fingerprint*: paste some of your own writing once, the model writes a short profile of how you write (rhythm, words, punctuation, voice, plus a few excerpts), and every rewrite follows it. You can see, relearn, switch off or delete it.
 - Language variant: EN US/UK, FR France/Maghreb, AR MSA/Tunisian/Egyptian/Gulf.
@@ -154,7 +159,8 @@ The local stock-phrase detector, which feeds the report and the highlighting, ha
 - Select text across sentences, then **Regenerate selection**.
 - Undo/redo for every change; edit the whole output by hand.
 - Word and character counts, reading time, length change in %.
-- Drag-and-drop import of .txt, .md, .docx and .pdf. Export as copy, .txt, .md, .docx (author, app and date metadata removed) or PDF (through the browser's print engine, which gives correct Arabic shaping and RTL).
+- **Graduation reports in Word or PDF.** Drop or pick a .docx or .pdf (a 100-page report is fine). From Word, Insan keeps the table of contents, captions (*Figure 3.1…*, *Tableau…*, «الشكل…»), tables, equations, images, the cover page and the references section out of the rewrite, shows headings for context but never changes them, and after the rewrite **Download Word file** gives back *the same .docx*: your styles, numbering, headers and footers, figures, tables, footnotes and citation fields stay where they were, only the prose changes. (Inline bold/italic inside a rewritten paragraph is not kept.) If you edit the text after importing, the result is saved as a new Word file instead. From PDF, running headers and footers, page numbers and table-of-contents lines are removed, headings are found by font size, hyphenated words are joined and paragraphs continue across pages; scanned PDFs (images only) are refused with an explanation. In the phone app, files are handed to the share sheet (Save to Files, Drive, WhatsApp…) because WebViews can't download.
+- Import of .txt and .md too. Export as copy, .txt, .md, .docx (author, app and date metadata removed) or PDF (through the browser's print engine, which gives correct Arabic shaping and RTL).
 - **Regenerate** next to Copy rewrites the original again for a different version (the previous one stays reachable with Undo).
 - Optional local history in IndexedDB (off until you turn it on in Settings), the 100 most recent conversions with their AI score before → after, search, delete and *Delete all history*.
 - Command palette (`Ctrl/⌘ K`), dark/light/system theme, interface in EN/FR/AR, phone layout (see *On your phone*), installable PWA.

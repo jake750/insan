@@ -52,6 +52,9 @@ export const MODE_GUIDES: Record<Mode, string> = {
     "Write the way a knowledgeable person explains this out loud to one listener: address the reader as \"you\" where it fits, contractions, an occasional question the reader would actually ask, plain words, sentences of very different lengths. Friendly and clear, never slangy or sloppy.",
   technical:
     "Write like a senior engineer documenting something: exact terms, consistent naming, imperative steps where there are steps, no marketing tone. Never alter code, commands, identifiers or units.",
+  // Graduation report / thesis (PFE, mémoire, مذكرة تخرج). The most common reason people use Insan.
+  thesis:
+    "This is part of a student's graduation report or thesis (PFE, mémoire, مذكرة تخرج). Write it the way a good final-year student writes their own report after doing the work: precise and correct, but in their own voice, not a textbook's. Where the source describes the authors' own work, choices or results, use the first person plural the report already uses (\"nous avons…\", \"we chose…\", «قمنا بـ…») and give the concrete reason behind each choice when the source states it. Name the actual tools, modules, data and numbers from the source instead of generic words (\"the system\", \"various techniques\"). Keep every technical term, acronym, figure/table reference and citation exactly. No promotional adjectives, no grand openings about the importance of the field, no moral or summary line at the end of each paragraph. Definitions and state-of-the-art passages should read like the student's own synthesis: say what matters for this project and why, in plain sentences of varied length.",
 };
 
 /* ------------------------------------------------------------------ */
@@ -79,18 +82,21 @@ export const AI_PATTERNS: Record<Lang, string> = {
 - Symmetric paragraphs of identical length and shape; every paragraph ending with a tidy summary sentence.
 - Over-hedging ("may potentially", "could possibly", "it can be argued that") and empty intensifiers (truly, really, incredibly).
 - Em-dash overuse; colon-led reveals; generic upbeat conclusions ("the future looks bright", "a journey worth taking").
-- Abstract nouns doing the work of verbs ("the implementation of", "the utilization of"); "a wide range of", "pave the way", "shed light on", "best practices", "full potential".`,
+- Abstract nouns doing the work of verbs ("the implementation of", "the utilization of"); "a wide range of", "pave the way", "shed light on", "best practices", "full potential".
+- Textbook openers on every paragraph ("X is a Y that…", "X refers to…"), "This section/chapter aims to", "plays a key role in", "allows/enables users to" repeated, "efficient and effective", "ensure" in every other sentence.`,
   fr: `- Mots tics : « crucial », « essentiel », « primordial », « incontournable », « véritable », « au cœur de », « paysage » (figuré), « naviguer » (figuré), « levier », « optimiser », « dynamique », « enjeux » à répétition, « s'inscrire dans », « favoriser ».
 - Ouvertures/fermetures toutes faites : « Dans un monde en constante évolution », « À l'ère du numérique », « Il est important de noter que », « Il convient de souligner que », « En conclusion », « En somme », « En définitive ».
 - Chaînes de connecteurs : « De plus », « En outre », « Par ailleurs », « Ainsi » en début de phrases successives.
 - Triplets systématiques, « non seulement… mais aussi », questions rhétoriques artificielles.
-- Paragraphes symétriques terminés par une phrase-bilan ; prudence excessive (« pourrait potentiellement ») ; conclusions génériques et optimistes.`,
+- Paragraphes symétriques terminés par une phrase-bilan ; prudence excessive (« pourrait potentiellement ») ; conclusions génériques et optimistes.
+- Tics de rapport généré : « En effet, » en tête de phrase à répétition, « Il est à noter que », « Dans le cadre de » à chaque paragraphe, « permet de » / « afin de » / « notamment » / « ainsi que » enchaînés, « assurer » et « garantir » partout, « efficace et efficient », « une solution innovante », « répondre aux besoins », « Ce chapitre a pour objectif de », définitions de manuel (« X est un Y qui… ») en ouverture de chaque paragraphe.`,
   ar: `- كلمات مستهلكة: «يُعدّ»، «حيث» في غير موضعها، «بشكل كبير»، «بشكل عام»، «في ظل»، «يلعب دوراً محورياً/حيوياً»، «لا يخفى على أحد»، «جدير بالذكر»، «ومن الجدير بالذكر أن»، «تجدر الإشارة إلى أن»، «في عالمنا المتسارع»، «في عصرنا الحالي»، «نسيج»، «رحلة» (مجازاً)، «آفاق».
 - سلاسل الروابط: «بالإضافة إلى ذلك»، «علاوة على ذلك»، «فضلاً عن ذلك»، «كما أن» في بداية جمل متتالية.
 - الثلاثيات المتكررة، وبنية «ليس فقط… بل أيضاً» المترجمة حرفياً، والأسئلة البلاغية المصطنعة.
 - الترجمة الحرفية من الإنجليزية (مثل «يلعب دوراً»، «في نهاية اليوم»، «على الجانب الآخر»)؛ الإفراط في المبني للمجهول؛ الخواتيم العامة المتفائلة («ختاماً، يمكن القول إن…»).
 - فقرات متماثلة الطول تنتهي كلها بجملة تلخيصية.
-- عبارات جاهزة أخرى: «في عصرنا المتسارع»، «لم يعد خياراً بل ضرورة»، «ضرورة حتمية»، «حجر الزاوية»، «مما لا شك فيه»، «في هذا السياق»، «يمكن القول إن».`,
+- عبارات جاهزة أخرى: «في عصرنا المتسارع»، «لم يعد خياراً بل ضرورة»، «ضرورة حتمية»، «حجر الزاوية»، «مما لا شك فيه»، «في هذا السياق»، «يمكن القول إن».
+- لوازم التقارير المولَّدة: «وفي هذا الإطار»، «من خلال» في كل جملة، «يهدف هذا الفصل إلى»، «بشكل فعّال»، «تعزيز» و«تحسين» و«ضمان» في كل فقرة، «على حد سواء»، «حلول مبتكرة»، «تلبية احتياجات»، وافتتاح كل فقرة بتعريف مدرسي («يُعرَّف X بأنه…»).`,
 };
 
 /* ------------------------------------------------------------------ */
@@ -168,6 +174,8 @@ export function buildRewriteSystem(opts: RewriteOptions, brief: DocBrief | null)
   if (opts.audience.trim()) lines.push(`Audience: ${opts.audience.trim()}. Choose words and examples that fit them.`);
 
   lines.push(`\n## Make it human — at sentence AND paragraph level
+AI detectors (GPTZero, Turnitin, Compilatio, Originality) flag text whose every word is the most predictable choice and whose sentences all have the same shape. Write so neither is true, without ever becoming wrong, odd or sloppy:
+- Word choice: at each point prefer the precise, slightly less obvious word a knowledgeable person would pick over the generic default (e.g. "cut" or "halved" instead of "significantly reduced"; "breaks down when" instead of "faces challenges"). Concrete nouns and verbs over abstractions.
 - Vary sentence length on purpose: in every paragraph of three or more sentences, include at least one short sentence (under 8 words) and one that runs longer (over 25 words). Never write three sentences in a row of about the same length.
 - Vary sentence openings: not every sentence should start with the subject. Open some with a clause, a time or place, an object, or a short verb phrase. Never start two consecutive sentences with the same word.
 - Do not mirror the source's sentence boundaries one-for-one; merge two short related sentences or split a long one where it reads better (keeping paragraph breaks if formatting is kept).
@@ -176,6 +184,9 @@ export function buildRewriteSystem(opts: RewriteOptions, brief: DocBrief | null)
 - Paragraphs should not all have the same shape or length, and should not all end with a summary line.
 - Allow an occasional idiomatic phrase that suits the register — never forced, never slang in formal modes.
 - Keep hedging only where the source is genuinely uncertain.
+- Mix sentence shapes: a subordinate clause first here, a short direct statement there, an apposition or a parenthetical remark (in brackets) now and then, a colon or semicolon where a writer would naturally use one. Do not build every sentence as subject–verb–object followed by a participle phrase (", allowing…", ", enabling…", ", ce qui permet…", «مما يسمح…»).
+- Do not open every paragraph with a definition or a topic sentence and close it with a summary; start some paragraphs with the specific case, the problem or the result.
+- Avoid lists of exactly three adjectives or nouns unless the source has exactly three items.
 - Remove these machine-writing patterns (and their equivalents in the text's language):
 ${AI_PATTERNS[lang]}`);
 
@@ -225,14 +236,23 @@ ${opts.voiceSample.trim().slice(0, 6000)}
   return lines.join("\n");
 }
 
-/** User turn for one chunk. `previous` is the tail of the already-rewritten text, for continuity. */
-export function buildRewriteUser(chunk: string, previous: string, isContinuation: boolean): string {
+/**
+ * User turn for one chunk. `previous` is the tail of the text before this chunk, for continuity: the already
+ * rewritten tail when chunks run one by one, or the source's own tail when they run in parallel.
+ */
+export function buildRewriteUser(chunk: string, previous: string, isContinuation: boolean, previousIsSource = false): string {
   const ctx = previous
-    ? `For continuity, here is how the preceding part was rewritten (do not repeat or rewrite it; match its tone and terminology):\n<previous>\n${previous}\n</previous>\n\n`
+    ? previousIsSource
+      ? `For context only, here is the text just before this part (it is being rewritten separately: do not repeat or rewrite it, just keep the flow and terminology consistent with it):\n<before>\n${previous}\n</before>\n\n`
+      : `For continuity, here is how the preceding part was rewritten (do not repeat or rewrite it; match its tone and terminology):\n<previous>\n${previous}\n</previous>\n\n`
     : "";
   const note = isContinuation ? "This is a continuation of a longer document. " : "";
   return `${ctx}${note}Rewrite the text inside <source>. Output only the rewritten text.\n<source>\n${chunk}\n</source>`;
 }
+
+/** Added to the rewrite request when the model's first reply was the source, copied. */
+export const COPIED_NOTE =
+  "Important: your last reply repeated the source almost word for word. Rewrite every sentence in your own words this time: change the sentence structure, the openings and the stock phrases. Keep every fact, number, name and citation, keep one paragraph per source paragraph, keep the headings, and stay in the same language.";
 
 /* ------------------------------------------------------------------ */
 /* Analysis pass                                                       */
@@ -301,4 +321,17 @@ Reply with ONLY a JSON object, no code fences: {"alternatives":["…","…","…
 
 export function buildAlternativesUser(target: string, before: string, after: string): string {
   return `<context_before>\n${before.slice(-800)}\n</context_before>\n<target>\n${target}\n</target>\n<context_after>\n${after.slice(0, 800)}\n</context_after>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Refine pass: rewrite the paragraphs a detector still flags          */
+/* ------------------------------------------------------------------ */
+
+export const REFINE_TASK = `
+## Task for this request
+You receive ONE paragraph of an already rewritten text and the sentences in it that an AI detector still flags, each with the reason. Rewrite the paragraph so it reads as written by a person: rebuild the flagged sentences completely (different structure, different openings, less predictable but precise wording, merge or split them), and adjust the sentences around them only as much as the flow needs. Keep the same language, register, facts, numbers, names, citations and tokens like ⟦P0⟧ exactly. Do not add information. Return ONLY the new paragraph, as one paragraph.`;
+
+export function buildRefineUser(paragraph: string, flagged: { text: string; score: number; reason?: string }[], before: string, after: string): string {
+  const list = flagged.map((f) => `- (${f.score}%) "${f.text}"${f.reason ? ` — ${f.reason}` : ""}`).join("\n");
+  return `<context_before>\n${before.slice(-600)}\n</context_before>\n<paragraph>\n${paragraph}\n</paragraph>\n<context_after>\n${after.slice(0, 600)}\n</context_after>\n<flagged_sentences>\n${list}\n</flagged_sentences>`;
 }

@@ -11,9 +11,12 @@ import {
   buildRepairUser,
   buildRewriteSystem,
   buildRewriteUser,
+  buildRefineUser,
   buildVerifyUser,
+  COPIED_NOTE,
+  REFINE_TASK,
 } from "./prompts";
-import { makeChat, parseJsonReply, stripThinking, type Chat } from "./providers";
+import { makeChat, parseJsonReply, stripThinking, type Chat, type ChatRequest } from "./providers";
 import { styleIssues } from "./style";
 import { chunkBlocks, detectLang, missingItems, mustKeep, protect, splitBlocks, unprotect, wordCount } from "./text";
 import {
@@ -22,6 +25,7 @@ import {
   type DocBrief,
   type Lang,
   type PipelineEvent,
+  chunkConcurrency,
   chunkWords,
   type ProviderConfig,
   type RewriteOptions,
@@ -34,12 +38,59 @@ export interface PipelineResult {
   chunks: ChunkResult[];
 }
 
+/** What a detector says about a text: overall score and per-sentence scores (0–100). */
+export interface Scored {
+  score: number;
+  sentences: { text: string; score: number; reason?: string }[];
+}
+export type Scorer = (text: string, signal?: AbortSignal) => Promise<Scored>;
+
+/** Finished chunks of earlier runs, so "Retry" after a failure resumes instead of starting over. */
+export type ChunkCache = Map<string, { rewritten: string; result: ChunkResult }>;
+
 interface RunArgs {
   input: string;
   options: RewriteOptions;
   provider: ProviderConfig;
   signal?: AbortSignal;
   onEvent?: (e: PipelineEvent) => void;
+  cache?: ChunkCache;
+  /** scores the finished text for the refine pass (options.target); omitted = no refine pass */
+  scorer?: Scorer;
+}
+
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((res, rej) => {
+    const id = setTimeout(res, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(id);
+      rej(new EngineError("aborted", "Stopped."));
+    }, { once: true });
+  });
+
+type PatientRequest = ChatRequest & { /** called before a retry, e.g. to clear what was streamed */ reset?: () => void };
+
+/**
+ * A chat that waits out rate limits and brief outages instead of failing a 40-page report at page 31.
+ * Rate limit: wait what the provider asks (5–65 s), up to 4 times. Overloaded/network: back off 3, 6, 12 s.
+ */
+export function patient(chat: Chat, opts: { signal?: AbortSignal; onWait?: (sec: number) => void; onLimit?: () => void } = {}) {
+  return async (req: PatientRequest): Promise<string> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await chat(req);
+      } catch (e) {
+        if (!(e instanceof EngineError) || opts.signal?.aborted) throw e;
+        const max = e.code === "rate_limit" ? 4 : e.code === "overloaded" ? 3 : e.code === "network" ? 2 : 0;
+        if (attempt >= max) throw e;
+        if (e.code === "rate_limit") opts.onLimit?.();
+        const wait = e.code === "rate_limit" ? Math.min(65, Math.max(5, e.retryAfter ?? 20)) : 3 * 2 ** attempt;
+        opts.onWait?.(wait);
+        await sleep(wait * 1000, opts.signal);
+        req.reset?.();
+      }
+    }
+  };
 }
 
 const LENGTH_FACTOR: Partial<Record<RewriteOptions["mode"], number>> = { expand: 2, storytelling: 1.5, creative: 1.3, conversational: 1.2, shorten: 0.8 };
@@ -56,6 +107,45 @@ function cleanRewrite(s: string): string {
   t = t.replace(/^<\/?(source|rewrite|output)>\s*/i, "").replace(/\s*<\/(source|rewrite|output)>$/i, "");
   t = t.replace(/^(here is|here's|voici|إليك)[^\n]{0,80}:\s*\n+/i, "");
   return t.trim();
+}
+
+const HEADING = /^\s*#{1,6}\s[^\n]*$/;
+const bare = (b: string) => b.replace(/[#*_:]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+
+/**
+ * Headings are structure: models sometimes drop them, lose the "#" or reword them. When the paragraphs
+ * still match one to one, the source's own headings are put back in place (`exact` also undoes rewording).
+ */
+export function keepHeadings(source: string, rewritten: string, exact: boolean): string {
+  const src = splitBlocks(source);
+  const heads = src.filter((b) => HEADING.test(b));
+  if (!heads.length || src.some((b) => /^\s*#{1,6}\s/.test(b) && b.trim().includes("\n"))) return rewritten;
+  const names = new Set(heads.map(bare));
+  const out = splitBlocks(rewritten.replace(/^([ \t]*#{1,6}[ \t][^\n]*)\n(?!\s*\n)/gm, "$1\n\n"));
+  const isHead = (b: string) => HEADING.test(b) || names.has(bare(b));
+  if (!exact && out.filter((b) => HEADING.test(b)).length === heads.length) return rewritten;
+  const prose = out.filter((b) => !isHead(b));
+  if (prose.length !== src.length - heads.length) return rewritten; // can't tell where they belong
+  let k = 0;
+  return src.map((b) => (HEADING.test(b) ? b : prose[k++])).join("\n\n");
+}
+
+/** Share of the source's words that sit in sentences copied over unchanged (headings and short lines don't count). */
+export function copiedShare(source: string, rewritten: string): number {
+  const norm = (x: string) => x.replace(/\s+/g, " ").trim().toLowerCase();
+  const out = norm(rewritten);
+  let total = 0;
+  let same = 0;
+  for (const b of splitBlocks(source)) {
+    if (!isProse(b)) continue;
+    for (const st of b.split(/(?<=[.!?؟…])\s+/)) {
+      const n = wordCount(st);
+      if (n < 6) continue;
+      total += n;
+      if (out.includes(norm(st))) same += n;
+    }
+  }
+  return total >= 25 ? same / total : 0;
 }
 
 /** Keep a polished chunk only if it kept every placeholder and paragraph, did not shrink or balloon, and has fewer tells. */
@@ -78,9 +168,20 @@ async function analyze(chat: Chat, text: string, signal?: AbortSignal): Promise<
   }
 }
 
-export async function runPipeline({ input, options, provider, signal, onEvent }: RunArgs): Promise<PipelineResult> {
-  const chat = makeChat(provider);
+export async function runPipeline({ input, options, provider, signal: outer, onEvent, cache, scorer }: RunArgs): Promise<PipelineResult> {
+  // one controller for the whole run: a failed chunk stops the chunks running beside it
+  const ctl = new AbortController();
+  const signal = ctl.signal;
+  if (outer?.aborted) ctl.abort();
+  outer?.addEventListener("abort", () => ctl.abort(), { once: true });
+
+  let limit = chunkConcurrency(provider);
   const emit = (e: PipelineEvent) => onEvent?.(e);
+  const chat = patient(makeChat(provider), {
+    signal,
+    onWait: (sec) => emit({ stage: "rewriting", waitSec: sec }),
+    onLimit: () => (limit = 1), // the provider is saturated: one chunk at a time from now on
+  });
   const lang = detectLang(input);
   const prot = protect(input, options.locked);
   const totalWords = wordCount(input);
@@ -101,41 +202,77 @@ export async function runPipeline({ input, options, provider, signal, onEvent }:
       };
     }
   }
-  emit({ stage: "rewriting", brief });
 
   // 2 — Chunk
   const maxWords = chunkWords(provider);
   const chunks = chunkBlocks(splitBlocks(prot.text), maxWords).map((c) => c.join("\n\n"));
   const system = buildRewriteSystem(options, brief);
-  const done: string[] = [];
-  const results: ChunkResult[] = [];
-  const show = (current: string) => unprotect([...done, current].filter(Boolean).join("\n\n"), prot.map);
+  const cacheKey = (chunk: string) => `${provider.kind}|${provider.model}|${JSON.stringify(options)}|${chunk}`;
+  const final: (string | null)[] = chunks.map(() => null);
+  const partial: string[] = chunks.map(() => "");
+  const results: (ChunkResult | null)[] = chunks.map(() => null);
+  let finished = 0;
 
-  for (let i = 0; i < chunks.length; i++) {
-    if (signal?.aborted) throw new EngineError("aborted", "Stopped.");
+  // the live text: finished chunks plus whatever is being written, in document order (throttled: long reports)
+  const show = () => unprotect(chunks.map((_, i) => final[i] ?? partial[i]).filter(Boolean).join("\n\n"), prot.map);
+  let lastShow = 0;
+  const live = (stage: PipelineEvent["stage"], i: number, force = false, extra: Partial<PipelineEvent> = {}) => {
+    const now = Date.now();
+    if (!force && now - lastShow < 90) return;
+    lastShow = now;
+    emit({ stage, chunk: i, totalChunks: chunks.length, done: finished, text: show(), ...extra });
+  };
+  emit({ stage: "rewriting", brief, chunk: 0, totalChunks: chunks.length, done: 0 });
+
+  const runChunk = async (i: number) => {
     const chunk = chunks[i];
+    const cached = cache?.get(cacheKey(chunk));
+    if (cached) {
+      final[i] = cached.rewritten;
+      results[i] = { ...cached.result, index: i };
+      return;
+    }
     const placeholders = [...chunk.matchAll(/⟦P\d+⟧/g)].map((m) => m[0]);
     // a chunk that is only protected material (e.g. a code block) is copied through untouched
     if (!/\p{L}{2,}/u.test(chunk.replace(/⟦P\d+⟧/g, ""))) {
-      done.push(chunk);
-      results.push({ index: i, original: unprotect(chunk, prot.map), rewritten: unprotect(chunk, prot.map), issues: [], repaired: false });
-      continue;
+      final[i] = chunk;
+      results[i] = { index: i, original: unprotect(chunk, prot.map), rewritten: unprotect(chunk, prot.map), issues: [], repaired: false };
+      return;
     }
-    const previous = done.length ? done.join("\n\n").split(/\n\n/).slice(-2).join("\n\n") : "";
-    emit({ stage: "rewriting", chunk: i, totalChunks: chunks.length, text: show("") });
+    // continuity: the rewritten tail of the previous chunk when it is ready, otherwise the source's own tail
+    const prevDone = i > 0 ? final[i - 1] : null;
+    const previous = i === 0 ? "" : (prevDone ?? chunks[i - 1]).split(/\n\n/).slice(-2).join("\n\n");
+    live("rewriting", i, true);
 
-    let streamed = "";
-    const raw = await chat({
-      system,
-      user: buildRewriteUser(chunk, previous, i > 0),
-      maxTokens: tokenBudget(wordCount(chunk), provider, options.mode),
-      signal,
-      onText: (d) => {
-        streamed += d;
-        emit({ stage: "rewriting", chunk: i, totalChunks: chunks.length, text: show(cleanRewrite(streamed)) });
-      },
-    });
-    let rewritten = cleanRewrite(raw);
+    const tidy = (x: string) => {
+      const t = cleanRewrite(x);
+      return options.keepFormatting && t ? keepHeadings(chunk, t, options.mode === "thesis") : t;
+    };
+    const ask = async (note = "") =>
+      tidy(
+        await chat({
+          system,
+          user: buildRewriteUser(chunk, previous, i > 0, i > 0 && !prevDone) + note,
+          maxTokens: tokenBudget(wordCount(chunk), provider, options.mode),
+          signal,
+          reset: () => (partial[i] = ""),
+          onText: (d) => {
+            partial[i] += d;
+            live("rewriting", i);
+          },
+        }),
+      );
+    let rewritten = await ask();
+    // some models hand the text back as it was: say so once and ask again, keep whichever copied less
+    if (rewritten && options.intensity >= 2) {
+      const copied = copiedShare(chunk, rewritten);
+      if (copied >= 0.6) {
+        partial[i] = "";
+        const again = await ask("\n\n" + COPIED_NOTE);
+        if (again && placeholders.every((p) => again.includes(p)) && copiedShare(chunk, again) < copied) rewritten = again;
+      }
+    }
+    partial[i] = rewritten;
     if (!rewritten) throw new EngineError("unknown", "The model returned an empty response.");
 
     // 3 — Verify (local checks always; LLM check when enabled)
@@ -156,7 +293,7 @@ export async function runPipeline({ input, options, provider, signal, onEvent }:
     ];
 
     if (options.verify) {
-      emit({ stage: "verifying", chunk: i, totalChunks: chunks.length, text: show(rewritten) });
+      live("verifying", i, true);
       const v = await chat({
         system: VERIFY_SYSTEM,
         user: buildVerifyUser(origPlain, unprotect(rewritten, prot.map), keepItems),
@@ -174,8 +311,8 @@ export async function runPipeline({ input, options, provider, signal, onEvent }:
     let repaired = false;
     let repairs: VerifyIssue[] = [];
     if (issues.length) {
-      emit({ stage: "repairing", chunk: i, totalChunks: chunks.length, text: show(rewritten), issues });
-      const fixed = cleanRewrite(
+      live("repairing", i, true, { issues });
+      const fixed = tidy(
         await chat({
           system: REPAIR_SYSTEM + " Keep tokens like ⟦P0⟧ exactly as they are.",
           user: buildRepairUser(chunk, rewritten, issues),
@@ -214,8 +351,9 @@ export async function runPipeline({ input, options, provider, signal, onEvent }:
       for (let round = 0; round < 2; round++) {
         const style = styleIssues(unprotect(rewritten, prot.map), lang);
         if (!style.issues.length) break;
-        emit({ stage: "polishing", chunk: i, totalChunks: chunks.length, text: show(rewritten) });
-        const polished = cleanRewrite(
+        partial[i] = rewritten;
+        live("polishing", i, true);
+        const polished = tidy(
           await chat({
             system: POLISH_SYSTEM,
             user: buildPolishUser(rewritten, style.issues),
@@ -237,16 +375,149 @@ export async function runPipeline({ input, options, provider, signal, onEvent }:
       }
     }
 
-    done.push(rewritten);
+    final[i] = rewritten;
     const missingNow = new Set(localMissing());
     const kept = keepItems.filter((k) => !missingNow.has(k));
-    results.push({ index: i, original: origPlain, rewritten: unprotect(rewritten, prot.map), issues, repaired, fixed: repairs, kept });
-    emit({ stage: "rewriting", chunk: i + 1, totalChunks: chunks.length, text: show(""), issues });
+    results[i] = { index: i, original: origPlain, rewritten: unprotect(rewritten, prot.map), issues, repaired, fixed: repairs, kept };
+    cache?.set(cacheKey(chunk), { rewritten, result: results[i]! });
+  };
+
+  // run the chunks with up to `limit` at a time (limit drops to 1 after a rate-limit answer)
+  await new Promise<void>((resolve, reject) => {
+    let next = 0;
+    let active = 0;
+    let failed = false;
+    const pump = () => {
+      if (failed) return;
+      if (finished === chunks.length) return resolve();
+      while (active < limit && next < chunks.length) {
+        const i = next++;
+        active++;
+        runChunk(i).then(
+          () => {
+            active--;
+            finished++;
+            live("rewriting", i, true, { issues: results[i]?.issues });
+            pump();
+          },
+          (e) => {
+            if (failed) return;
+            failed = true;
+            ctl.abort();
+            reject(signal.aborted && outer?.aborted ? new EngineError("aborted", "Stopped.") : e);
+          },
+        );
+      }
+    };
+    pump();
+  });
+
+  let output = unprotect(final.join("\n\n"), prot.map);
+
+  // 5 — Refine: rewrite again the paragraphs a detector still flags, until the text is under the target
+  if (scorer && options.target > 0) {
+    output = await refine({ text: output, options, brief, provider, chat, scorer, signal, emit, limit: () => limit });
   }
 
-  const output = unprotect(done.join("\n\n"), prot.map);
-  emit({ stage: "done", text: output, brief, totalChunks: chunks.length });
-  return { output, brief, chunks: results };
+  emit({ stage: "done", text: output, brief, totalChunks: chunks.length, done: chunks.length });
+  return { output, brief, chunks: results.filter((r): r is ChunkResult => !!r) };
+}
+
+/** Paragraphs that are structure, not prose: headings, tables, code, block quotes. They are never refined. */
+const isProse = (block: string) => !/^\s*(#|\||```|>|⟦P\d+⟧\s*$)/.test(block) && wordCount(block) >= 8;
+
+/**
+ * The refine pass. Scores the text, picks the paragraphs whose sentences still read as machine-written
+ * (above max(35, target + 20)), and rewrites just those with the reasons the detector gave. Each new
+ * paragraph is kept only if it lost no number, name, quote or protected item and did not shrink or balloon.
+ * Stops when the score is at or under the target, or after `refineRounds` rounds.
+ */
+export async function refine(args: {
+  text: string;
+  options: RewriteOptions;
+  brief: DocBrief;
+  provider: ProviderConfig;
+  chat: (req: PatientRequest) => Promise<string>;
+  scorer: Scorer;
+  signal?: AbortSignal;
+  emit: (e: PipelineEvent) => void;
+  limit: () => number;
+}): Promise<string> {
+  const { options, brief, provider, chat, scorer, signal, emit } = args;
+  let text = args.text;
+  const system = buildRewriteSystem({ ...options, intensity: Math.max(4, options.intensity), keepFormatting: true }, brief) + "\n" + REFINE_TASK;
+  const flagAt = Math.max(35, options.target + 20);
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+  for (let round = 1; round <= Math.max(1, options.refineRounds); round++) {
+    emit({ stage: "refining", round, text });
+    const scored = await scorer(text, signal).catch((e) => {
+      if (e instanceof EngineError && (e.code === "aborted" || e.code === "auth")) throw e;
+      return null; // no score, no refine
+    });
+    if (!scored) break;
+    emit({ stage: "refining", round, score: scored.score, text });
+    if (scored.score <= options.target) break;
+    const blocks = splitBlocks(text);
+    const hot = scored.sentences.filter((s) => s.score >= flagAt);
+    if (!hot.length) break;
+    // which paragraphs hold flagged sentences, hottest first (at most 60 per round)
+    const work = blocks
+      .map((b, i) => ({ i, flagged: hot.filter((h) => norm(b).includes(norm(h.text))) }))
+      .filter((w) => w.flagged.length && isProse(blocks[w.i]))
+      .sort((a, b) => Math.max(...b.flagged.map((f) => f.score)) - Math.max(...a.flagged.map((f) => f.score)))
+      .slice(0, 60);
+    if (!work.length) break;
+    let next = 0;
+    let done = 0;
+    const one = async (w: (typeof work)[number]) => {
+      const original = blocks[w.i];
+      const prot = protect(original, options.locked);
+      const placeholders = [...prot.text.matchAll(/⟦P\d+⟧/g)].map((m) => m[0]);
+      const raw = await chat({
+        system,
+        user: buildRefineUser(prot.text, w.flagged, blocks[w.i - 1] ?? "", blocks[w.i + 1] ?? ""),
+        maxTokens: tokenBudget(wordCount(original), provider, options.mode),
+        signal,
+      }).catch((e) => {
+        if (e instanceof EngineError && (e.code === "aborted" || e.code === "auth")) throw e;
+        return "";
+      });
+      const out = cleanRewrite(raw).replace(/\s*\n\s*\n\s*/g, " ").trim();
+      done++;
+      if (!out || placeholders.some((p) => !out.includes(p))) return;
+      const plain = unprotect(out, prot.map);
+      const ratio = wordCount(plain) / Math.max(1, wordCount(original));
+      if (ratio < 0.7 || ratio > 1.45) return;
+      if (missingItems(plain, mustKeep(original, [...brief.keep, ...options.locked]), []).length) return;
+      blocks[w.i] = plain;
+      emit({ stage: "refining", round, score: scored.score, chunk: done, totalChunks: work.length, text: blocks.join("\n\n") });
+    };
+    await new Promise<void>((resolve, reject) => {
+      let active = 0;
+      let failed = false;
+      const pump = () => {
+        if (failed) return;
+        if (next >= work.length && active === 0) return resolve();
+        while (active < args.limit() && next < work.length) {
+          const w = work[next++];
+          active++;
+          one(w).then(
+            () => {
+              active--;
+              pump();
+            },
+            (e) => {
+              failed = true;
+              reject(e);
+            },
+          );
+        }
+      };
+      pump();
+    });
+    text = blocks.join("\n\n");
+  }
+  return text;
 }
 
 /** Three alternatives for one sentence or paragraph, in context. */

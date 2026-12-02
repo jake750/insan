@@ -197,3 +197,144 @@ export async function finishProcessText(text?: string) {
     await (await processTextPlugin()).finish(text === undefined ? {} : { text });
   } catch {}
 }
+
+/* ---------- open a page on top of the app (key setup), clipboard, coming back ---------- */
+
+/**
+ * Opens `url` over the app: an in-app browser tab (Custom Tabs / SFSafariViewController) in the native app,
+ * a popup window on the web. Google sign-in works in both (it is blocked inside plain WebViews).
+ * `onClosed` fires when the user comes back. Returns a function that stops listening, and whether it opened.
+ */
+export async function openOver(url: string, onClosed: () => void): Promise<{ off: () => void; opened: boolean }> {
+  if (isNative()) {
+    try {
+      const { Browser } = await import("@capacitor/browser");
+      const h = await Browser.addListener("browserFinished", onClosed);
+      await Browser.open({ url, presentationStyle: "popover", toolbarColor: "#1d2d4e" });
+      return { off: () => void h.remove(), opened: true };
+    } catch {
+      /* fall through to a plain window */
+    }
+  }
+  const w = Math.min(520, screen.availWidth);
+  const h = Math.min(760, screen.availHeight);
+  const win = window.open(url, "insan-key", `popup=yes,width=${w},height=${h},left=${Math.max(0, (screen.availWidth - w) / 2)},top=${Math.max(0, (screen.availHeight - h) / 2)}`);
+  const onFocus = () => onClosed();
+  window.addEventListener("focus", onFocus);
+  const id = win
+    ? setInterval(() => {
+        if (!win.closed) return;
+        clearInterval(id);
+        onClosed();
+      }, 700)
+    : 0;
+  return {
+    off: () => {
+      window.removeEventListener("focus", onFocus);
+      if (id) clearInterval(id);
+    },
+    opened: !!win, // null: the browser blocked the popup; the caller offers a plain link instead
+  };
+}
+
+/** Close the in-app browser tab if it is still open (native only). */
+export async function closeOver() {
+  if (!isNative()) return;
+  try {
+    const { Browser } = await import("@capacitor/browser");
+    await Browser.close();
+  } catch {}
+}
+
+/**
+ * What is on the clipboard, or null. In the app this reads directly (Android shows its own "pasted" notice).
+ * On the web it reads silently only when the browser already allows it, unless `asked` (a tap on Paste).
+ */
+export async function canReadClipboard(): Promise<boolean> {
+  if (isNative()) return true;
+  try {
+    const st = await navigator.permissions?.query({ name: "clipboard-read" as PermissionName });
+    return st?.state === "granted";
+  } catch {
+    return false;
+  }
+}
+
+export async function readClipboard(asked = false): Promise<string | null> {
+  try {
+    if (isNative()) {
+      const { Clipboard } = await import("@capacitor/clipboard");
+      const r = await Clipboard.read();
+      return typeof r.value === "string" ? r.value : null;
+    }
+    if (!navigator.clipboard?.readText) return null;
+    if (!asked) {
+      const st = await navigator.permissions?.query({ name: "clipboard-read" as PermissionName }).catch(() => null);
+      if (st?.state !== "granted") return null;
+    }
+    return await navigator.clipboard.readText();
+  } catch {
+    return null;
+  }
+}
+
+/** Calls `cb` whenever the app comes back to the front (app resume, tab focus). */
+export async function onReturn(cb: () => void): Promise<() => void> {
+  const vis = () => document.visibilityState === "visible" && cb();
+  document.addEventListener("visibilitychange", vis);
+  let off = () => document.removeEventListener("visibilitychange", vis);
+  if (isNative()) {
+    try {
+      const { App } = await import("@capacitor/app");
+      const h = await App.addListener("resume", cb);
+      const prev = off;
+      off = () => {
+        prev();
+        void h.remove();
+      };
+    } catch {}
+  }
+  return off;
+}
+
+/* ---------- saving files ---------- */
+
+/**
+ * Save a generated file. The Android/iOS WebView ignores download links, so in the app the file is written
+ * to the cache and handed to the share sheet (Save to Files, Drive, WhatsApp, email…). Returns false on the
+ * web, where the caller uses a normal download.
+ */
+export async function nativeSave(blob: Blob, filename: string, title: string): Promise<boolean> {
+  if (!isNative()) return false;
+  try {
+    const { Filesystem, Directory } = await import("@capacitor/filesystem");
+    const data = await new Promise<string>((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result).split(",")[1] ?? "");
+      r.onerror = () => rej(r.error);
+      r.readAsDataURL(blob);
+    });
+    const { uri } = await Filesystem.writeFile({ path: filename, data, directory: Directory.Cache });
+    const { Share } = await import("@capacitor/share");
+    await Share.share({ title, files: [uri], dialogTitle: title }).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* ---------- keep the screen on during long jobs ---------- */
+
+let wake: { release: () => Promise<void> } | null = null;
+/** Keeps the screen awake while a long report is rewritten (phones would sleep and pause the work). */
+export async function keepAwake(on: boolean) {
+  try {
+    if (on && !wake) wake = (await (navigator as Navigator & { wakeLock?: { request: (t: "screen") => Promise<{ release: () => Promise<void> }> } }).wakeLock?.request("screen")) ?? null;
+    else if (!on && wake) {
+      await wake.release();
+      wake = null;
+    }
+  } catch {
+    wake = null;
+  }
+}

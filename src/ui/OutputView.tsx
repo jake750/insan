@@ -121,7 +121,7 @@ export const OutputView = memo(function OutputView({ doc, streaming, view, input
   return (
     <div className="prose-text" dir="auto" data-lang={lang} style={{ whiteSpace: "normal" }}>
       {doc.map((para, p) => (
-        <div className="para" key={p} dir="auto">
+        <div className="para" key={p} dir="auto" data-h={/^\s*#{1,6}\s/.test(para[0]?.text ?? "") || undefined} style={{ ["--i" as string]: Math.min(p, 14) }}>
           {para.map((s, i) => {
             const h = heat?.get(s.id);
             return (

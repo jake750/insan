@@ -8,9 +8,9 @@ import type { Lang } from "./types";
 
 /** Connectors that read as machine-written when they open a sentence. Natural ones (but, however, لكن) are not here. */
 const STOCK_OPENERS: Record<Lang, string[]> = {
-  en: ["moreover", "furthermore", "additionally", "in addition", "in conclusion", "in summary", "overall", "ultimately", "notably", "importantly", "in essence", "consequently"],
-  fr: ["de plus", "en outre", "par ailleurs", "en conclusion", "en somme", "en définitive", "de surcroît", "ainsi", "dès lors"],
-  ar: ["بالإضافة إلى ذلك", "علاوة على ذلك", "فضلاً عن ذلك", "فضلا عن ذلك", "إضافة إلى ذلك", "ختاماً", "ختاما", "في الختام", "وفي الختام", "وختاماً", "ومن ناحية أخرى", "وبالتالي"],
+  en: ["moreover", "furthermore", "additionally", "in addition", "in conclusion", "in summary", "overall", "ultimately", "notably", "importantly", "in essence", "consequently", "indeed", "it is worth noting"],
+  fr: ["de plus", "en outre", "par ailleurs", "en conclusion", "en somme", "en définitive", "de surcroît", "ainsi", "dès lors", "en effet", "il est à noter que", "il convient de noter"],
+  ar: ["بالإضافة إلى ذلك", "علاوة على ذلك", "فضلاً عن ذلك", "فضلا عن ذلك", "إضافة إلى ذلك", "ختاماً", "ختاما", "في الختام", "وفي الختام", "وختاماً", "ومن ناحية أخرى", "وبالتالي", "وفي هذا الإطار", "في هذا الإطار", "وفي هذا السياق", "تجدر الإشارة إلى"],
 };
 
 const fold = (s: string) =>

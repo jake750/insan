@@ -28,15 +28,28 @@ export function useDetection(input: string, output: string, lang: Lang, streamin
     return s.detect.judge || Object.values(s.detect.enabled).some(Boolean);
   }, []);
 
+  /** The sources a check uses. `judge: true` asks the user's model even when the judge is off in Settings. */
+  const sources = (judge?: boolean) => {
+    const s = useStore.getState();
+    const provider = s.providerConfig();
+    const llm = (judge || s.detect.judge) && (provider.apiKey.trim() || provider.kind === "openai") ? provider : null;
+    const external = Object.entries(s.detect.enabled)
+      .filter(([, on]) => on)
+      .map(([id]) => ({ id, creds: s.keys.det[id] ?? {} }));
+    const post: HttpPost = nativePost ?? (s.provider.useProxy ? proxiedPost(s.provider.proxyUrl) : autoPost(s.provider.proxyUrl));
+    return { llm, external, post };
+  };
+
+  /** Scores a text for the refine pass: the model judge plus every detector switched on. */
+  const score = useCallback(
+    (text: string, signal?: AbortSignal) => detect(text, { lang, ...sources(true), signal }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [lang],
+  );
+
   const run = useCallback(
-    async (texts: { input?: string; output?: string }) => {
-      const s = useStore.getState();
-      const provider = s.providerConfig();
-      const llm = s.detect.judge && (provider.apiKey.trim() || provider.kind === "openai") ? provider : null;
-      const external = Object.entries(s.detect.enabled)
-        .filter(([, on]) => on)
-        .map(([id]) => ({ id, creds: s.keys.det[id] ?? {} }));
-      const post: HttpPost = nativePost ?? (s.provider.useProxy ? proxiedPost(s.provider.proxyUrl) : autoPost(s.provider.proxyUrl));
+    async (texts: { input?: string; output?: string }, opts: { judge?: boolean } = {}) => {
+      const { llm, external, post } = sources(opts.judge);
       ac.current?.abort();
       const ctl = new AbortController();
       ac.current = ctl;
@@ -62,5 +75,5 @@ export function useDetection(input: string, output: string, lang: Lang, streamin
   // a full result only counts while the text it scored is still the current text
   const inRes = full.input && full.input.text === input ? full.input.result : inLocal;
   const outRes = full.output && full.output.text === output ? full.output.result : outLocal;
-  return { inRes, outRes, checking, error, run, hasRemote, reset: () => setFull({}) };
+  return { inRes, outRes, checking, error, run, score, hasRemote, reset: () => setFull({}) };
 }

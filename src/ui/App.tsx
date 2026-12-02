@@ -1,9 +1,14 @@
 "use client";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { analyzeText } from "../analysis/metrics";
 import { ADAPTERS, type DetectionResult } from "../detection";
 import { detectLocal } from "../detection/local";
-import { finishProcessText, getProcessText, haptic, hideSplash, isNative, nativeCopy, onSharedText, shareText, themeSystemBars } from "../native";
+import { finishProcessText, getProcessText, haptic, hideSplash, isNative, keepAwake, nativeCopy, nativeSave, onSharedText, shareText, themeSystemBars } from "../native";
+import { writeDocx, type DocxSource } from "../engine/docx";
+import type { ChunkCache, Scorer } from "../engine/pipeline";
+import { Onboarding } from "./Onboarding";
+import { XSTRINGS } from "./strings-x";
 import { DetectReport, reasonText } from "./detect/DetectReport";
 import { ScoreCard, ScorePill } from "./detect/ScoreCard";
 import { DSTRINGS } from "./detect/strings";
@@ -12,10 +17,10 @@ import { Sheet } from "./Sheet";
 import { buildDoc, docText, findSeg, replaceParagraph, updateSeg, type Doc } from "../engine/doc";
 import { alternatives, runPipeline } from "../engine/pipeline";
 import { detectLang, wordCount } from "../engine/text";
-import { EngineError, GEMINI, MODES, chunkWords, isLocalEndpoint, type DocBrief, type Mode, type PipelineStage, type VerifyIssue } from "../engine/types";
+import { EngineError, MODES, chunkConcurrency, chunkWords, isLocalEndpoint, type DocBrief, type Mode, type PipelineStage, type VerifyIssue } from "../engine/types";
 import { CommandPalette, type Command } from "./CommandPalette";
 import { Dialog } from "./Dialog";
-import { copyText, esc, exportDocx, exportPdf, exportText, importFile } from "./files";
+import { copyText, download, esc, exportDocx, exportPdf, exportText, importDocument } from "./files";
 import { addHistory, type HistoryItem } from "./history";
 import { HistoryDialog } from "./HistoryDialog";
 import { MODE_HINTS, MODE_LABELS, STRINGS, fmt, type Strings, type UILang } from "./i18n";
@@ -33,6 +38,7 @@ import {
   IconDiff,
   IconDownload,
   IconEdit,
+  IconFile,
   IconHistory,
   IconInstall,
   IconLock,
@@ -72,6 +78,23 @@ interface RunState {
   stage: PipelineStage;
   chunk: number;
   total: number;
+  /** chunks finished (they run in parallel) */
+  done: number;
+  started: number;
+  /** when the first chunk finished, for the time-left estimate */
+  firstDoneAt?: number;
+  waitUntil?: number;
+  round?: number;
+  score?: number;
+}
+
+/** The file the text came from; a .docx keeps its original so the result can go back into the same layout. */
+interface FileInfo {
+  name: string;
+  kind: "txt" | "md" | "docx" | "pdf";
+  pages?: number;
+  kept: number;
+  docx?: DocxSource;
 }
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -82,6 +105,7 @@ export default function App() {
   const { options, setOptions, uiLang, theme, provider, keys, hydrated } = store;
   const t = STRINGS[uiLang];
   const d = DSTRINGS[uiLang];
+  const x = XSTRINGS[uiLang];
 
   const [input, setInput] = useState("");
   const [doc, setDoc] = useState<Doc | null>(null);
@@ -117,6 +141,11 @@ export default function App() {
   const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
   const [exportOpen, setExportOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [file, setFile] = useState<FileInfo | null>(null);
+  const [importing, setImporting] = useState<{ name: string; p?: number; n?: number } | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const chunkCache = useRef<ChunkCache>(new Map());
+  const dragDepth = useRef(0);
 
   const abortRef = useRef<AbortController | null>(null);
   const busyRef = useRef(false);
@@ -256,15 +285,13 @@ export default function App() {
   busyRef.current = busy;
   const remoteNeedsKey = provider.kind === "anthropic" || !isLocalEndpoint(provider.baseUrl);
   const hasModel = !remoteNeedsKey || !!keyFor(keys, provider).trim();
-  // first run: a free Gemini key pasted right here, no trip to Settings
-  const [quickKey, setQuickKey] = useState("");
-  const startGemini = () => {
-    if (!quickKey.trim()) return;
-    store.setProvider({ kind: "openai", baseUrl: GEMINI.baseUrl, model: GEMINI.model, noThink: false });
-    store.setKey("openai", quickKey.trim());
-    setQuickKey("");
-  };
+  // on a phone the first screen is the editor: without a model, open on the free-key setup instead
+  useEffect(() => {
+    if (hydrated && !hasModel && mobile) setTab("output");
+  }, [hydrated, hasModel, mobile]);
   const parts = Math.ceil(words / chunkWords(provider));
+  // the imported Word file can take the rewrite back only while the text is still the one it produced
+  const sameLayout = !!file?.docx && input === file.docx.input;
 
   const errText = useCallback(
     (e: unknown) => {
@@ -303,7 +330,8 @@ export default function App() {
   const humanize = useCallback(async () => {
     if (busy || !input.trim()) return;
     if (!hasModel) {
-      setDialog("settings");
+      setTab("output"); // the free-key setup lives there
+      document.getElementById("quick-key")?.focus();
       return;
     }
     setError(null);
@@ -317,26 +345,66 @@ export default function App() {
     abortRef.current = ac;
     streamRef.current = "";
     setStreaming("");
-    setRun({ stage: "analyzing", chunk: 0, total: 1 });
+    const started = Date.now();
+    setRun({ stage: "analyzing", chunk: 0, total: 1, done: 0, started });
+    void keepAwake(true);
+    const providerCfg = store.providerConfig();
+    const opts = store.rewriteOptions();
+    // the refine pass needs a judge call per ~100 sentences: worth it on cloud models, too slow on a local one
+    const refineOn = opts.target > 0 && !isLocalEndpoint(providerCfg.kind === "anthropic" ? "" : providerCfg.baseUrl);
+    const scorer: Scorer = async (text, signal) => {
+      const r = await det.score(text, signal);
+      return { score: r.score, sentences: r.sentences.map((s) => ({ text: s.text, score: s.score, reason: s.reasons[0] ? reasonText(d, s.reasons[0]) : undefined })) };
+    };
+    // a new text or new settings make earlier finished chunks useless; a retry of the same run reuses them
+    if (chunkCache.current.size > 400) chunkCache.current.clear();
     try {
       const res = await runPipeline({
         input,
-        options: store.rewriteOptions(),
-        provider: store.providerConfig(),
+        options: refineOn ? opts : { ...opts, target: 0 },
+        provider: providerCfg,
         signal: ac.signal,
+        cache: chunkCache.current,
+        scorer: refineOn ? scorer : undefined,
         onEvent: (e) => {
           if (e.text !== undefined) {
             streamRef.current = e.text;
             setStreaming(e.text);
           }
           if (e.brief) setBrief(e.brief);
-          setRun((r) => ({ stage: e.stage, chunk: e.chunk ?? r?.chunk ?? 0, total: e.totalChunks ?? r?.total ?? 1 }));
+          setRun((r) => {
+            const base = r ?? { stage: e.stage, chunk: 0, total: 1, done: 0, started };
+            const done = e.done ?? base.done;
+            return {
+              ...base,
+              stage: e.waitSec ? base.stage : e.stage,
+              chunk: e.chunk ?? base.chunk,
+              total: e.stage === "refining" ? base.total : e.totalChunks ?? base.total,
+              done,
+              firstDoneAt: base.firstDoneAt ?? (done > 0 ? Date.now() : undefined),
+              waitUntil: e.waitSec ? Date.now() + e.waitSec * 1000 : e.stage === base.stage && !e.text ? base.waitUntil : undefined,
+              round: e.round ?? base.round,
+              score: e.score ?? base.score,
+            };
+          });
         },
       });
       commit(buildDoc(input, res.output));
       setLocked(new Set());
+      chunkCache.current.clear(); // kept only to resume a failed run; "Regenerate" must write a fresh version
       haptic("success");
-      if (useStore.getState().detect.autoCheck && det.hasRemote()) det.run({ input, output: res.output });
+      if (document.visibilityState === "hidden") {
+        const prev = document.title;
+        document.title = `✓ ${x.notifyDone}`;
+        const back = () => {
+          document.title = prev;
+          document.removeEventListener("visibilitychange", back);
+        };
+        document.addEventListener("visibilitychange", back);
+      }
+      // after a refine pass, show the same kind of score it aimed at (judge + detectors), not only the local one
+      if (refineOn) det.run({ output: res.output }, { judge: true }); // only the result: a report's input would cost as many calls again
+      else if (useStore.getState().detect.autoCheck && det.hasRemote()) det.run({ input, output: res.output });
       const left = res.chunks.flatMap((c) => c.issues);
       const fixed = res.chunks.flatMap((c) => c.fixed ?? []);
       setMeaning({ fixed, left, kept: [...new Set(res.chunks.flatMap((c) => c.kept ?? []))], full: options.verify });
@@ -351,8 +419,16 @@ export default function App() {
       setStreaming(null);
       setRun(null);
       abortRef.current = null;
+      void keepAwake(false);
     }
-  }, [busy, input, hasModel, options, store, commit, lang, det]);
+  }, [busy, input, hasModel, options, store, commit, lang, det, d, x]);
+
+  // a clock for the time-left estimate and the rate-limit countdown, only while a run is going
+  useEffect(() => {
+    if (!run) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [run !== null]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
@@ -558,12 +634,39 @@ export default function App() {
 
   /* ---------- files ---------- */
   const onFile = async (f: File | undefined) => {
-    if (!f) return;
+    if (!f || importing) return;
+    setImporting({ name: f.name });
     try {
-      const text = await importFile(f);
-      setInput(text);
+      const r = await importDocument(f, (p, n) => setImporting({ name: f.name, p, n }));
+      setInput(r.text);
+      setFile({ name: f.name, kind: r.kind, pages: r.pages, kept: r.kept, docx: r.docx });
+      setDoc(null);
+      setPast([]);
+      setFuture([]);
+      setVerdict(null);
+      setMeaning(null);
       setTab("input");
+      haptic("success");
       toast(fmt(t.imported, { name: f.name }));
+    } catch (e) {
+      const m = e instanceof Error ? e.message : "";
+      toast(m === "scanned" ? x.errScanned : m === "encrypted" ? x.errEncrypted : m === "doc" ? x.errDoc : m === "unsupported" ? x.errUnsupported : t.importFailed);
+    } finally {
+      setImporting(null);
+    }
+  };
+  const baseName = (n: string) => n.replace(/\.[^.]+$/, "");
+  /** Hand a finished file to the user: share sheet in the phone app, a normal download in the browser. */
+  const saveBlob = async (blob: Blob, name: string) => {
+    if (!(await nativeSave(blob, name, x.savedShare))) await download(blob, name);
+  };
+  const exportSameLayout = async () => {
+    setExportOpen(false);
+    if (!file?.docx || !outputText) return toast(t.nothingToExport);
+    try {
+      const blob = await writeDocx(file.docx, outputText);
+      await saveBlob(blob, `${baseName(file.name)} - Insan.docx`);
+      haptic("success");
     } catch {
       toast(t.importFailed);
     }
@@ -622,7 +725,7 @@ export default function App() {
       else if (busy) stop();
     } else if (e.altKey && /^Digit[1-9]$/.test(e.code)) {
       e.preventDefault();
-      setOptions({ mode: MODES[Number(e.code.slice(5)) - 1] });
+      pickMode(MODES[Number(e.code.slice(5)) - 1]);
     }
   };
   useEffect(() => {
@@ -630,6 +733,18 @@ export default function App() {
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
   }, []);
+
+  /** Switch mode; the selected pill glides to its new place (View Transitions where the browser has them). */
+  const pickMode = useCallback(
+    (m: Mode) => {
+      const go = () => flushSync(() => setOptions({ mode: m }));
+      const vt = (document as Document & { startViewTransition?: (cb: () => void) => unknown }).startViewTransition;
+      if (vt && !matchMedia("(prefers-reduced-motion: reduce)").matches) vt.call(document, go);
+      else go();
+      haptic();
+    },
+    [setOptions],
+  );
 
   /* ---------- command palette ---------- */
   const setUi = (l: UILang) => store.set({ uiLang: l });
@@ -642,6 +757,7 @@ export default function App() {
     { id: "undo", label: t.undo, hint: `${MOD} Z`, run: undo, disabled: !past.length },
     { id: "redo", label: t.redo, hint: `${MOD} ⇧ Z`, run: redo, disabled: !future.length },
     { id: "edit", label: t.editText, run: () => setEditing(outputText), disabled: !doc },
+    ...(sameLayout && file ? [{ id: "x-same", label: `${t.export}: ${fmt(x.exportSameLayout, { name: file.name })}`, keywords: "word docx pfe rapport report مذكرة", run: exportSameLayout, disabled: !doc }] : []),
     { id: "x-txt", label: `${t.export}: ${t.exportTxt}`, run: () => doExport("txt"), disabled: !doc },
     { id: "x-md", label: `${t.export}: ${t.exportMd}`, run: () => doExport("md"), disabled: !doc },
     { id: "x-docx", label: `${t.export}: ${t.exportDocx}`, run: () => doExport("docx"), disabled: !doc },
@@ -696,9 +812,19 @@ export default function App() {
     polishing: t.stagePolishing,
     verifying: t.stageVerifying,
     repairing: t.stageRepairing,
+    refining: x.stageRefining,
     done: t.stageDone,
   };
-  const stageOrder: PipelineStage[] = ["analyzing", "rewriting", "verifying", "polishing"];
+  const stageOrder: PipelineStage[] = ["analyzing", "rewriting", "verifying", "polishing", "refining"];
+  const refineShown = options.target > 0 && !(provider.kind === "openai" && isLocalEndpoint(provider.baseUrl));
+  // time left: average time per finished chunk × chunks still to go (shown once a chunk has finished)
+  const eta = (() => {
+    if (!run || run.stage === "refining" || !run.firstDoneAt || run.done <= 0 || run.done >= run.total) return null;
+    const per = (now - run.started) / run.done;
+    const left = Math.max(0, per * (run.total - run.done));
+    return left < 45000 ? x.etaSoon : fmt(x.eta, { m: Math.max(1, Math.round(left / 60000)) });
+  })();
+  const waitLeft = run?.waitUntil ? Math.max(0, Math.ceil((run.waitUntil - now) / 1000)) : 0;
 
   // Render only after settings are read from this browser (no server/client mismatch, no flash).
   if (!hydrated) return <div className="shell" aria-busy="true" />;
@@ -790,7 +916,7 @@ export default function App() {
       <div className="modebar">
         <div className="modes" role="toolbar" aria-label={t.modes}>
           {MODES.map((m) => (
-            <button key={m} className="mode" aria-pressed={options.mode === m} title={MODE_HINTS[uiLang][m]} onClick={() => setOptions({ mode: m as Mode })}>
+            <button key={m} className="mode" aria-pressed={options.mode === m} title={MODE_HINTS[uiLang][m]} onClick={() => pickMode(m as Mode)}>
               {MODE_LABELS[uiLang][m]}
             </button>
           ))}
@@ -817,31 +943,72 @@ export default function App() {
         <section
           className="pane pane-input"
           aria-label={t.original}
-          onDragOver={(e) => {
+          data-dragging={dragging || undefined}
+          onDragEnter={(e) => {
+            if (!e.dataTransfer.types.includes("Files")) return;
             e.preventDefault();
+            dragDepth.current++;
             setDragging(true);
           }}
-          onDragLeave={() => setDragging(false)}
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes("Files")) e.preventDefault();
+          }}
+          onDragLeave={() => {
+            dragDepth.current = Math.max(0, dragDepth.current - 1);
+            if (!dragDepth.current) setDragging(false);
+          }}
           onDrop={(e) => {
             e.preventDefault();
+            dragDepth.current = 0;
             setDragging(false);
             onFile(e.dataTransfer.files[0]);
           }}
-          style={dragging ? { outline: "2px dashed var(--brand)", outlineOffset: -6 } : undefined}
         >
+          {dragging && (
+            <div className="drop-zone" aria-hidden="true">
+              <div className="drop-card">
+                <span className="drop-icon"><IconFile size={30} /></span>
+                <strong>{x.dropTitle}</strong>
+                <span>{x.dropBody}</span>
+              </div>
+            </div>
+          )}
           <div className="pane-head">
             <div className="pane-title">{t.original}</div>
             <input ref={fileRef} type="file" hidden accept=".txt,.md,.markdown,.docx,.pdf,text/plain,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={(e) => { onFile(e.target.files?.[0]); e.target.value = ""; }} />
-            <button className="btn" onClick={() => fileRef.current?.click()} title=".txt .md .docx .pdf">
+            <button className="btn" onClick={() => fileRef.current?.click()} title=".docx .pdf .txt .md" disabled={!!importing || busy}>
               <IconUpload size={16} /> <span className="hide-sm">{t.importFile}</span>
             </button>
-            <button className="btn btn-icon" onClick={() => { setInput(""); inputRef.current?.focus(); }} disabled={!input} aria-label={t.clear} title={t.clear}>
+            <button className="btn btn-icon" onClick={() => { setInput(""); setFile(null); inputRef.current?.focus(); }} disabled={!input} aria-label={t.clear} title={t.clear}>
               <IconTrash size={16} />
             </button>
           </div>
+          {importing && (
+            <div className="file-card" data-loading role="status">
+              <span className="file-icon"><IconFile size={20} /></span>
+              <div className="grow">
+                <strong><bdi>{importing.n ? fmt(x.readingPages, { p: importing.p ?? 0, n: importing.n }) : fmt(x.reading, { name: importing.name })}</bdi></strong>
+                <div className="file-bar"><i style={{ width: importing.n ? `${((importing.p ?? 0) / importing.n) * 100}%` : "35%" }} data-indeterminate={!importing.n || undefined} /></div>
+              </div>
+            </div>
+          )}
+          {file && !importing && input.trim() && (
+            <div className="file-card" data-kind={file.kind}>
+              <span className="file-icon" data-kind={file.kind}>{file.kind === "docx" ? "W" : file.kind === "pdf" ? "PDF" : <IconFile size={18} />}</span>
+              <div className="grow">
+                <strong><bdi>{file.name}</bdi></strong>
+                <span className="file-meta">
+                  {[file.pages ? fmt(x.filePages, { n: file.pages }) : "", fmt(x.fileWords, { w: words.toLocaleString(uiLang) })].filter(Boolean).join(" · ")}
+                </span>
+                {file.kept > 0 && <span className="file-meta">{fmt(x.fileKept, { n: file.kept })}</span>}
+                {file.docx && <span className="file-meta" data-tone={sameLayout ? "ok" : "warn"}>{sameLayout ? x.fileLayout : x.fileEdited}</span>}
+              </div>
+              <button className="btn btn-icon" onClick={() => setFile(null)} aria-label={x.fileDetach} title={x.fileDetach}><IconX size={15} /></button>
+            </div>
+          )}
           {words > 1500 && (
             <div className="notice warn" role="note">
-              {words > 20000 ? fmt(t.veryLongText, { w: words.toLocaleString(uiLang) }) : fmt(t.longText, { n: parts })}
+              {words > 20000 && !file ? fmt(t.veryLongText, { w: words.toLocaleString(uiLang) }) : chunkConcurrency(provider) > 1 ? fmt(x.importLong, { w: words.toLocaleString(uiLang), n: parts }) : fmt(t.longText, { n: parts })}
             </div>
           )}
           <div className="pane-body">
@@ -879,7 +1046,7 @@ export default function App() {
         <section className="pane pane-output" aria-label={t.rewrite}>
           <div className="pane-head">
             <div className="pane-title">
-              {t.rewrite}
+              <span className="pane-title-text">{t.rewrite}</span>
               {verdict && meaning && !busy && (
                 <button
                   className="chip meaning-chip"
@@ -945,20 +1112,50 @@ export default function App() {
           {busy && run && (
             <>
               <div className="progress" aria-hidden="true">
-                <i style={{ width: `${Math.min(100, ((run.chunk + (run.stage === "verifying" || run.stage === "repairing" ? 0.7 : run.stage === "polishing" ? 0.92 : 0.3)) / Math.max(1, run.total)) * 100)}%` }} />
+                <i
+                  style={{
+                    width: `${
+                      run.stage === "refining"
+                        ? 100
+                        : run.stage === "analyzing"
+                          ? 4
+                          : Math.min(99, ((run.done + 0.35 * Math.min(chunkConcurrency(provider), run.total - run.done)) / Math.max(1, run.total)) * 100)
+                    }%`,
+                  }}
+                />
               </div>
-              <div className="stages" style={{ padding: "8px 16px 0" }} role="status">
-                {stageOrder.filter((s) => (s !== "verifying" || options.verify) && (s !== "polishing" || options.polish)).map((s) => {
-                  const cur = run.stage === "repairing" ? "verifying" : run.stage;
-                  const state = s === cur ? "active" : stageOrder.indexOf(s) < stageOrder.indexOf(cur as PipelineStage) ? "done" : "todo";
-                  return (
-                    <span className="stage" data-state={state} key={s}>
-                      <span className="dot" />
-                      {s === cur && run.stage === "repairing" ? t.stageRepairing : stageLabel[s]}
-                      {s === "rewriting" && run.total > 1 && ` (${Math.min(run.chunk + 1, run.total)} ${t.of} ${run.total})`}
-                    </span>
-                  );
-                })}
+              <div className="stages run-stages" role="status">
+                {stageOrder
+                  .filter((s) => (s !== "verifying" || options.verify) && (s !== "polishing" || options.polish) && (s !== "refining" || refineShown))
+                  .map((s) => {
+                    const cur = run.stage === "repairing" ? "verifying" : run.stage;
+                    // with parallel chunks, rewriting/checking/polishing overlap: they all stay "active" until the last chunk is done
+                    const chunkStage = s === "rewriting" || s === "verifying" || s === "polishing";
+                    const inChunks = cur !== "analyzing" && cur !== "refining" && run.done < run.total;
+                    const state =
+                      s === cur || (chunkStage && inChunks && stageOrder.indexOf(s) <= stageOrder.indexOf(cur as PipelineStage))
+                        ? "active"
+                        : stageOrder.indexOf(s) < stageOrder.indexOf(cur as PipelineStage) || (chunkStage && cur === "refining")
+                          ? "done"
+                          : "todo";
+                    return (
+                      <span className="stage" data-state={state} key={s}>
+                        <span className="dot" />
+                        {s === cur && run.stage === "repairing" ? t.stageRepairing : stageLabel[s]}
+                      </span>
+                    );
+                  })}
+                <span className="run-meta">
+                  {waitLeft > 0
+                    ? fmt(x.waitingLimit, { s: waitLeft })
+                    : run.stage === "refining"
+                      ? run.score !== undefined
+                        ? fmt(x.refineRound, { r: run.round ?? 1, s: run.score, t: options.target })
+                        : x.refineCheck
+                      : run.total > 1 && run.stage !== "analyzing"
+                        ? [fmt(x.partsDone, { d: run.done, n: run.total }), eta].filter(Boolean).join(" · ")
+                        : ""}
+                </span>
               </div>
             </>
           )}
@@ -1000,44 +1197,15 @@ export default function App() {
                 onParaVariants={onParaVariants}
               />
             ) : !hasModel ? (
-              <div className="empty">
-                <Logo size={36} draw />
-                <h2>{t.noModelTitle}</h2>
-                <p>{t.geminiStartBody}</p>
-                <ol className="start-steps">
-                  <li>
-                    <a className="link" href={GEMINI.keyUrl} target="_blank" rel="noopener noreferrer">{t.geminiStep1}</a>
-                  </li>
-                  <li>{t.geminiStep2}</li>
-                </ol>
-                <form className="start-key" onSubmit={(e) => { e.preventDefault(); startGemini(); }}>
-                  <input
-                    id="quick-key"
-                    className="input"
-                    dir="ltr"
-                    type="password"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="AIza…"
-                    aria-label={t.apiKey}
-                    value={quickKey}
-                    onChange={(e) => setQuickKey(e.target.value)}
-                  />
-                  <button className="btn btn-primary" type="submit" disabled={!quickKey.trim()}>
-                    <IconSpark size={16} /> {t.geminiStart}
-                  </button>
-                </form>
-                <p className="start-note">{t.noModelBody} {t.geminiHelp}</p>
-                <div className="start-more">
-                  <span>{t.otherModels}:</span>
-                  <button className="link" onClick={() => { store.setProvider({ kind: "anthropic", model: "claude-opus-5-5" }); setDialog("settings"); }}>
-                    {t.addClaudeKey}
-                  </button>
-                  <button className="link" onClick={() => { store.setProvider({ kind: "openai", baseUrl: "http://localhost:11434/v1", model: "qwen3.5:4b", noThink: true }); setDialog("settings"); }}>
-                    {t.useOllama}
-                  </button>
-                </div>
-              </div>
+              <Onboarding
+                t={t}
+                x={x}
+                onMore={(which) => {
+                  if (which === "claude") store.setProvider({ kind: "anthropic", model: "claude-opus-5-5" });
+                  if (which === "ollama") store.setProvider({ kind: "openai", baseUrl: "http://localhost:11434/v1", model: "qwen3.5:4b", noThink: true });
+                  setDialog("settings");
+                }}
+              />
             ) : (
               <div className="empty">
                 <PulseLine />
@@ -1063,6 +1231,11 @@ export default function App() {
                 <IconRedo size={16} /> <span className="hide-sm">{t.regenerateAll}</span>
               </button>
             )}
+            {sameLayout && doc && !busy && (
+              <button className="btn btn-primary btn-docx" onClick={exportSameLayout} title={file ? fmt(x.exportSameLayout, { name: file.name }) : undefined}>
+                <IconDownload size={16} /> {x.downloadReport}
+              </button>
+            )}
             <button className="btn" onClick={copyOut} disabled={!doc || busy}>
               <IconCopy size={16} /> {t.copy}
             </button>
@@ -1075,6 +1248,11 @@ export default function App() {
               </button>
               {exportOpen && (
                 <div className="menu" role="menu" onMouseLeave={() => setExportOpen(false)}>
+                  {sameLayout && file && (
+                    <button role="menuitem" className="menu-strong" onClick={exportSameLayout}>
+                      <IconFile size={16} /> <bdi>{fmt(x.exportSameLayout, { name: file.name })}</bdi>
+                    </button>
+                  )}
                   {(["txt", "md", "docx", "pdf"] as const).map((k) => (
                     <button key={k} role="menuitem" onClick={() => doExport(k)}>
                       {t[`export${k[0].toUpperCase()}${k.slice(1)}` as "exportTxt"]}
@@ -1304,9 +1482,15 @@ export default function App() {
               <IconSpark size={18} /> {t.humanize}
             </button>
           )}
-          <button className="btn btn-line" onClick={() => { checkAi(); setReportOpen(true); }} disabled={(!input.trim() && !outputText) || det.checking}>
-            <IconScan size={18} /> {d.checkAi}
-          </button>
+          {sameLayout && doc && !busy ? (
+            <button className="btn btn-line" onClick={exportSameLayout}>
+              <IconDownload size={18} /> Word
+            </button>
+          ) : (
+            <button className="btn btn-line" onClick={() => { checkAi(); setReportOpen(true); }} disabled={(!input.trim() && !outputText) || det.checking}>
+              <IconScan size={18} /> {d.checkAi}
+            </button>
+          )}
           <button className="btn btn-line btn-icon" onClick={copyOut} disabled={!doc || busy} aria-label={t.copy}>
             <IconCopy size={18} />
           </button>
